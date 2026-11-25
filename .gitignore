@@ -19,6 +19,8 @@ dataset/*.pcapng
 # Generated models
 models/*.pkl
 models/*.joblib
+# Exception: the Day 7 primary deployment model is version-controlled
+!models/multiclass_rf_pipeline_v1.joblib
 
 # Logs
 logs/*.log

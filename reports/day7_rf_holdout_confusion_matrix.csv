@@ -1,0 +1,13 @@
+Actual \ Predicted,BENIGN,DoS Hulk,DoS GoldenEye,FTP-Patator,SSH-Patator,DoS slowloris,DoS Slowhttptest,Web Attack - Brute Force,Web Attack - XSS,Infiltration,Web Attack - SQL Injection,Heartbleed
+BENIGN,29929,28,6,0,0,0,9,7,20,1,0,0
+DoS Hulk,3,19981,14,0,0,0,0,0,2,0,0,0
+DoS GoldenEye,0,0,2057,0,0,0,2,0,0,0,0,0
+FTP-Patator,0,0,0,1587,0,0,0,0,1,0,0,0
+SSH-Patator,0,0,0,0,1179,0,0,0,0,0,0,0
+DoS slowloris,2,0,0,0,0,1153,4,1,0,0,0,0
+DoS Slowhttptest,3,0,1,0,0,7,1087,1,1,0,0,0
+Web Attack - Brute Force,1,0,0,0,0,0,0,179,120,0,1,0
+Web Attack - XSS,0,0,0,0,0,0,0,35,96,0,0,0
+Infiltration,2,0,0,0,0,0,0,0,0,5,0,0
+Web Attack - SQL Injection,0,0,1,0,0,0,0,2,0,0,1,0
+Heartbleed,0,0,0,0,0,0,0,0,0,0,0,2
