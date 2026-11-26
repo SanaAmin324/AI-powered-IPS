@@ -25,6 +25,10 @@ models/*.joblib
 # Logs
 logs/*.log
 logs/*.json
+logs/*.db
+logs/*.db-journal
+logs/*.db-wal
+logs/*.db-shm
 
 # Environment variables and secrets
 .env
