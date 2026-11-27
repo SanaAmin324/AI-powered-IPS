@@ -111,20 +111,26 @@ def main():
         st.markdown("### AI-IPS Security Dashboard")
         st.warning(DISCLAIMER)
 
+    # Expected model-loading failures get a short, safe message; the full
+    # exception goes to the terminal only. Other exceptions (code bugs) are not
+    # caught here - with client.showErrorDetails = "none" Streamlit shows only a
+    # generic message in the browser and prints the traceback to the terminal.
     try:
         engine = get_engine()
-    except ModelIntegrityError as error:
-        st.error(f"The saved model failed its integrity check and was not loaded: {error}")
+    except ModelIntegrityError:
+        services.logger.exception("Model integrity check failed; the dashboard cannot process traffic")
+        st.error(services.MODEL_INTEGRITY_MESSAGE)
         st.stop()
-    except (OSError, ValueError) as error:
-        st.error(f"The saved model could not be loaded: {error}")
+    except services.MODEL_LOAD_ERRORS:
+        services.logger.exception("The saved model could not be loaded")
+        st.error(services.MODEL_UNAVAILABLE_MESSAGE)
         st.stop()
 
     init_session_state(engine)
     with st.sidebar:
         st.caption(f"Session blocklist: {len(st.session_state.ips.blocklist)} simulated block(s) "
                    "(in memory, lost when the session ends)")
-        st.caption(f"Event database: `{st.session_state.db_path}`")
+        st.caption(f"Event database: {services.database_location(st.session_state.db_path)}")
 
     navigation.run()
 

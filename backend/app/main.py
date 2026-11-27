@@ -51,6 +51,8 @@ REST interface to the **AI-powered Intrusion Prevention System** academic protot
   then, and a database failure never undoes it.
 * Run with **one Uvicorn worker only**: the blocklist and the processed-run cache live in this
   process's memory.
+* The run cache keeps at most **200 runs and 10,000 outcomes in total** (configurable). The oldest
+  runs are evicted first; an evicted run - logged or not - can no longer be logged (HTTP 404).
 """
 
 OPENAPI_TAGS = [
@@ -107,7 +109,7 @@ def create_app(settings=None, *, blocklist_config=None, clock=None):
         app.state.blocklist = SimulatedBlocklist(blocklist_config, clock=clock)
         app.state.ips = (None if app.state.engine is None else
                          SimulatedIPS(app.state.engine, app.state.policy_config, app.state.blocklist))
-        app.state.run_cache = RunCache(settings.run_cache_size)
+        app.state.run_cache = RunCache(settings.run_cache_size, settings.run_cache_max_outcomes)
         try:
             yield
         finally:

@@ -5,6 +5,8 @@ network). The placeholder pages do not open the database, so no file is
 written to logs/.
 """
 
+import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,7 +20,8 @@ from sklearn.pipeline import Pipeline
 from streamlit.testing.v1 import AppTest
 
 from dashboard import services as sv
-from src.ml.prediction_engine import DEFAULT_MODEL_PATH, ModelIntegrityError, PredictionEngine, sha256_of_file
+from src.ml.prediction_engine import (DEFAULT_METADATA_PATH, DEFAULT_MODEL_PATH, ModelIntegrityError,
+                                      PredictionEngine, sha256_of_file)
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = str(ROOT / "dashboard" / "app.py")
@@ -206,6 +209,179 @@ class TestOverviewPage(unittest.TestCase):
         refuse.assert_not_called()
         self.assertEqual(sha256_of_file(DEFAULT_MODEL_PATH), before)
         self.assertIs(app.session_state["ips"], state["ips"])     # no second IPS was created
+
+
+# --------------------------------------------------------------------------
+# Stage 13.3 - Streamlit configuration and graceful model-loading failures
+# --------------------------------------------------------------------------
+
+def displayed_text(app):
+    """Everything the browser would show: messages, text and exception elements."""
+    parts = []
+    for kind in ("error", "warning", "info", "success", "markdown", "caption", "exception"):
+        parts += [str(getattr(element, "value", "")) for element in getattr(app, kind)]
+    return "\n".join(parts)
+
+
+class TestStreamlitConfiguration(unittest.TestCase):
+
+    def setUp(self):
+        import tomllib
+        with open(ROOT / ".streamlit" / "config.toml", "rb") as handle:
+            self.config = tomllib.load(handle)
+
+    def test_server_is_local_only_and_upload_limit_matches_the_app(self):
+        self.assertEqual(self.config["server"]["address"], "localhost")
+        self.assertEqual(self.config["server"]["maxUploadSize"], 5)
+        self.assertEqual(self.config["server"]["maxUploadSize"] * 1024 * 1024, sv.MAX_UPLOAD_BYTES)
+
+    def test_existing_and_error_detail_settings(self):
+        self.assertIs(self.config["browser"]["gatherUsageStats"], False)        # preserved
+        self.assertEqual(self.config["client"]["showErrorDetails"], "none")      # tracebacks: terminal only
+
+    def test_streamlit_reads_the_settings(self):
+        from streamlit import config as st_config
+        st_config.get_config_options(force_reparse=True)
+        try:
+            self.assertEqual(st_config.get_option("server.address"), "localhost")
+            self.assertEqual(st_config.get_option("server.maxUploadSize"), 5)
+            self.assertEqual(st_config.get_option("client.showErrorDetails"), "none")
+        finally:
+            st_config.get_config_options(force_reparse=True)
+
+
+SECRET = r"C:\Users\someone\secret-models\multiclass.joblib SECRET-DETAIL"
+
+
+class TestModelLoadingFailures(unittest.TestCase):
+    """Expected failures -> one safe message; code bugs -> not swallowed."""
+
+    def setUp(self):
+        st.cache_resource.clear()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        st.cache_resource.clear()
+        self.tmp.cleanup()
+
+    def run_with(self, side_effect=None, engine_factory=None):
+        target = ({"side_effect": side_effect} if side_effect is not None
+                  else {"new": engine_factory})
+        name = "dashboard.services.load_engine" if side_effect is not None else "dashboard.services.PredictionEngine"
+        with mock.patch(name, **target), self.assertLogs("aiips.dashboard", "ERROR") as logged:
+            app = run_app()
+        return app, "\n".join(logged.output)
+
+    def assertSafeFailure(self, app, logged, message, secrets=(SECRET,)):
+        self.assertEqual(len(app.exception), 0, [e.value for e in app.exception])
+        self.assertEqual([e.value for e in app.error], [message])
+        self.assertNotIn("ips", app.session_state)                        # stopped before session setup
+        shown = displayed_text(app)
+        for secret in secrets:
+            self.assertNotIn(secret, shown)
+        self.assertNotIn("Traceback", shown)
+        self.assertIn("Traceback", logged)                                 # full details for developers
+
+    def test_every_expected_failure_type_gets_the_safe_message(self):
+        import pickle
+        for error in (KeyError(SECRET), TypeError(SECRET), EOFError(SECRET), pickle.UnpicklingError(SECRET),
+                      FileNotFoundError(2, "No such file", SECRET), PermissionError(SECRET),
+                      ValueError(SECRET), ImportError(SECRET), ModuleNotFoundError(SECRET)):
+            with self.subTest(error=type(error).__name__):
+                st.cache_resource.clear()
+                app, logged = self.run_with(side_effect=error)
+                self.assertSafeFailure(app, logged, sv.MODEL_UNAVAILABLE_MESSAGE)
+                self.assertIn("SECRET-DETAIL", logged)
+
+    def test_integrity_failure_gets_its_own_safe_message(self):
+        app, logged = self.run_with(side_effect=ModelIntegrityError(f"Checksum mismatch for {SECRET}"))
+        self.assertSafeFailure(app, logged, sv.MODEL_INTEGRITY_MESSAGE)
+
+    def test_programming_errors_are_not_swallowed(self):
+        """AttributeError / NameError are bugs, not 'model unavailable': they stay visible."""
+        for error in (AttributeError("bug"), NameError("bug"), ZeroDivisionError("bug")):
+            with self.subTest(error=type(error).__name__):
+                st.cache_resource.clear()
+                with mock.patch("dashboard.services.load_engine", side_effect=error):
+                    app = run_app()
+                self.assertEqual(len(app.exception), 1)
+                self.assertNotIn(sv.MODEL_UNAVAILABLE_MESSAGE, [e.value for e in app.error])
+        self.assertFalse(issubclass(AttributeError, sv.MODEL_LOAD_ERRORS))
+        # The same AttributeError / IndexError raised by the loading code itself (not
+        # while unpickling) is a bug: load_engine() lets it through unchanged.
+        for error in (AttributeError("bug"), IndexError("bug")):
+            with self.subTest(inside_load_engine=type(error).__name__):
+                with mock.patch("dashboard.services.PredictionEngine", side_effect=error):
+                    with self.assertRaises(type(error)):
+                        sv.load_engine()
+
+    # -- real damaged files in a temporary folder (the project's models/ is never touched) --
+    def metadata(self, **changes):
+        meta = json.loads(DEFAULT_METADATA_PATH.read_text(encoding="utf-8"))
+        meta.update(changes)
+        return meta
+
+    def engine_from(self, model_path, metadata):
+        meta_path = self.dir / "metadata.json"
+        if isinstance(metadata, (bytes, str)):
+            meta_path.write_bytes(metadata if isinstance(metadata, bytes) else metadata.encode())
+        else:
+            meta_path.write_text(json.dumps(metadata), encoding="utf-8")
+        return lambda: PredictionEngine(model_path=model_path, metadata_path=meta_path)
+
+    def damaged_model(self, content):
+        path = self.dir / "model.joblib"
+        path.write_bytes(content)
+        return path, self.metadata(artifact={**self.metadata()["artifact"],
+                                             "sha256": hashlib.sha256(content).hexdigest()})
+
+    def test_real_damaged_files(self):
+        model_bytes_head = DEFAULT_MODEL_PATH.read_bytes()[:4096]
+        cases = {
+            "missing model file": lambda: self.engine_from(self.dir / "absent.joblib", self.metadata()),
+            "invalid metadata JSON": lambda: self.engine_from(DEFAULT_MODEL_PATH, "{not json"),
+            "metadata missing a key": lambda: self.engine_from(
+                DEFAULT_MODEL_PATH, {k: v for k, v in self.metadata().items() if k != "artifact"}),
+            "metadata with a wrong type": lambda: self.engine_from(DEFAULT_MODEL_PATH, self.metadata(artifact="x")),
+            "truncated model": lambda: self.engine_from(*self.damaged_model(model_bytes_head)),
+            "not a pickle": lambda: self.engine_from(*self.damaged_model(b"definitely not a pickle")),
+            # a pickle that refers to a class which does not exist (incompatible artifact)
+            "incompatible artifact": lambda: self.engine_from(
+                *self.damaged_model(b"cbuiltins\nno_such_class_in_this_version\n.")),
+            "missing module": lambda: self.engine_from(*self.damaged_model(b"cno_such_module_xyz\nThing\n.")),
+        }
+        for name, factory in cases.items():
+            with self.subTest(case=name):
+                st.cache_resource.clear()
+                app, logged = self.run_with(engine_factory=factory())
+                self.assertSafeFailure(app, logged, sv.MODEL_UNAVAILABLE_MESSAGE,
+                                       secrets=(str(self.dir), self.tmp.name, "absent.joblib"))
+
+    def test_real_checksum_mismatch(self):
+        meta = self.metadata(artifact={**self.metadata()["artifact"], "sha256": "0" * 64})
+        app, logged = self.run_with(engine_factory=self.engine_from(DEFAULT_MODEL_PATH, meta))
+        self.assertSafeFailure(app, logged, sv.MODEL_INTEGRITY_MESSAGE, secrets=(str(self.dir), "0" * 64))
+
+    def test_sidebar_and_overview_show_no_absolute_database_path(self):
+        app = run_app(db_path=str(self.dir / "SECRET-FOLDER" / "events.db"))
+        sidebar = " ".join(c.value for c in app.sidebar.caption)
+        self.assertIn("Event database: a custom event database location", sidebar)
+        self.assertNotIn("SECRET-FOLDER", displayed_text(app))
+        self.assertNotIn(self.tmp.name, displayed_text(app))
+        default = run_app(db_path=None)                          # the real default path, read-only check
+        sidebar = " ".join(c.value for c in default.sidebar.caption)
+        self.assertIn("Event database: the default event database (logs/ips_events.db", sidebar)
+        self.assertNotIn(str(ROOT), displayed_text(default))
+        self.assertFalse(any((ROOT / "logs").glob("*.db*")))     # nothing was created
+
+    def test_successful_loading(self):
+        app = run_app()
+        self.assertEqual(len(app.exception), 0)
+        self.assertEqual(len(app.error), 0)
+        self.assertIn("ips", app.session_state)
+        self.assertEqual(sha256_of_file(DEFAULT_MODEL_PATH),
+                         json.loads(DEFAULT_METADATA_PATH.read_text(encoding="utf-8"))["artifact"]["sha256"])
 
 
 if __name__ == "__main__":

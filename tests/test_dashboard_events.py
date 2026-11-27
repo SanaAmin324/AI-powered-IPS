@@ -153,9 +153,12 @@ class TestDatabaseStates(EventsPageTestCase):
 
     def test_query_failure_is_reported(self):
         from src.database.event_store import EventStoreError
-        with mock.patch("dashboard.services.count_events", side_effect=EventStoreError("disk I/O error")):
+        with mock.patch("dashboard.services.count_events",
+                        side_effect=EventStoreError(r"disk I/O error in C:\secret\events.db")):
             self.start()
-        self.assertIn("The search failed: disk I/O error", self.text("error"))
+        self.assertIn("The search failed: the event database could not be used", self.text("error"))
+        self.assertNotIn("disk I/O", self.text("error"))                     # raw message not shown
+        self.assertNotIn("secret", self.text("error"))
 
 
 class TestOverviewAndCharts(EventsPageTestCase):
@@ -361,6 +364,77 @@ class TestSafety(EventsPageTestCase):
         imported = {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
         imported |= {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
         self.assertEqual(imported & {"sqlite3", "subprocess", "socket", "os", "requests", "urllib", "http"}, set())
+
+
+class TestSafeMessages(EventsPageTestCase):
+    """Stage 13.3: no raw exception text, database paths or stored submitted values."""
+
+    def all_text(self):
+        return " ".join(self.text(kind) for kind in ("error", "info", "markdown", "caption", "warning"))
+
+    def test_corrupt_database_error_shows_no_path_or_sqlite_text(self):
+        corrupt = Path(self.tmp.name) / "SECRET-FOLDER-corrupt.db"
+        corrupt.write_bytes(b"this is not a database")
+        with self.assertLogs("aiips.dashboard", "ERROR") as logged:
+            self.start(db_path=corrupt)
+        errors = self.text("error")
+        self.assertIn("The event database could not be read", errors)
+        self.assertIn("corrupt or incompatible", errors)
+        self.assertNotIn("SECRET-FOLDER", errors)
+        self.assertNotIn("file is not a database", errors)
+        self.assertIn("file is not a database", "\n".join(logged.output))
+
+    def test_events_table_is_a_formula_safe_copy_and_the_database_is_unchanged(self):
+        db = Path(self.tmp.name) / "formula-events.db"
+        frame = sv.validate_csv(CSV, self.engine.feature_columns).features.iloc[:4]
+        outcomes = SimulatedIPS(self.engine).process(frame, ["192.0.2.1"] * 4,
+                                                     ["=cmd|' /C calc'!A0", " +1", "@SUM(1)", None])
+        with SQLiteEventStore(db) as store:
+            store.log_outcomes(outcomes)
+        before = hashlib.sha256(db.read_bytes()).hexdigest()
+        self.start(db_path=db)
+        table = self.events_table().sort_values("Event ID")
+        self.assertEqual(table["Record ID"].tolist(), ["'=cmd|' /C calc'!A0", "' +1", "'@SUM(1)", "(none)"])
+        self.assertEqual(table["Malicious score"].dtype.kind, "f")
+        self.assertEqual(hashlib.sha256(db.read_bytes()).hexdigest(), before)         # stored values untouched
+        with SQLiteEventStore(db) as store:
+            self.assertEqual(sorted(e["record_id"] or "" for e in store.query_events()),
+                             ["", " +1", "=cmd|' /C calc'!A0", "@SUM(1)"])
+
+    def test_database_location_text_has_no_absolute_path(self):
+        missing = Path(self.tmp.name) / "SECRET-FOLDER" / "absent.db"
+        self.start(db_path=missing)
+        self.assertIn("No event database exists yet (a custom event database location", self.text("info"))
+        self.assertNotIn("SECRET-FOLDER", self.all_text())
+        self.start()                                                          # existing database
+        self.assertIn("Database: a custom event database location", self.text("caption"))
+        self.assertNotIn(self.tmp.name, self.all_text())
+
+    def test_invalid_ip_filter_does_not_echo_the_typed_value(self):
+        self.start()
+        self.rerun(self.app.text_input(key="ev_ip").set_value("SECRET-not-an-ip"))
+        errors = self.text("error")
+        self.assertIn("Invalid filter: the source IP must be one valid IPv4 or IPv6 address", errors)
+        self.assertNotIn("SECRET", errors)
+
+    def test_stored_invalid_input_and_ip_errors_are_shown_without_submitted_values(self):
+        db = Path(self.tmp.name) / "invalid-events.db"
+        frame = sv.validate_csv(CSV, self.engine.feature_columns).features.iloc[:3].astype(object)
+        frame.loc[0, "Flow Duration"] = "SECRET-VALUE"            # library input: Day 8 INVALID_INPUT
+        outcomes = SimulatedIPS(self.engine).process(frame, ["SECRET-IP", "192.0.2.5", "192.0.2.6"])
+        self.assertEqual(outcomes[0].policy_decision.primary_reason, "INVALID_INPUT")
+        self.assertIn("SECRET-VALUE", outcomes[0].policy_decision.error)          # raw data really has it
+        with SQLiteEventStore(db) as store:
+            store.log_outcomes(outcomes)
+            stored = next(e for e in store.query_events() if e["position"] == 0)
+        self.start(db_path=db)
+        self.rerun(self.app.selectbox(key="ev_detail").set_value(stored["event_id"]))
+        shown = self.all_text()
+        self.assertIn("Input error: Column 'Flow Duration' contains non-numeric values (the values are not shown)",
+                      self.text("error"))
+        self.assertIn(sv.INVALID_INPUT_EXPLANATION, self.text("info"))
+        self.assertIn("IP error: not a valid IPv4 or IPv6 address", self.text("markdown"))
+        self.assertNotIn("SECRET", shown)
 
 
 if __name__ == "__main__":

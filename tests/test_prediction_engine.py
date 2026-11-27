@@ -326,5 +326,147 @@ class TestNoRetraining(EngineTestCase):
         self.assertEqual(file_before, self.engine.metadata["artifact"]["sha256"])
 
 
+# --------------------------------------------------------------------------
+# Stage 13.2 - every record in a list of dicts is checked on its own
+# --------------------------------------------------------------------------
+
+class TestPerRecordSchema(EngineTestCase):
+    """A feature missing from one record must never be supplied by another record.
+
+    Before Stage 13.2, pandas built one table from the union of all records'
+    names, so a record missing a feature was accepted (and could be ALLOWED)
+    whenever another record in the batch had that feature.
+    """
+
+    def records(self, *positions):
+        return [self.one_record(p) for p in positions]
+
+    def without(self, record, name):
+        return {k: v for k, v in record.items() if k != name}
+
+    def test_one_and_two_complete_records(self):
+        one = self.engine.predict(self.records(0))
+        self.assertEqual(len(one), 1)
+        two = self.engine.predict(self.records(0, 30))
+        self.assertEqual(len(two), 2)
+        assert_frame_equal(two.reset_index(drop=True),
+                           self.engine.predict(self.features.iloc[[0, 30]]).reset_index(drop=True))
+
+    def test_missing_key_record_alone_is_rejected(self):
+        with self.assertRaisesRegex(SchemaError, "required feature.*missing") as caught:
+            self.engine.predict([self.without(self.one_record(0), "Flow Duration")])
+        self.assertEqual(caught.exception.positions, (0,))
+
+    def test_missing_key_record_mixed_with_a_complete_record_is_rejected(self):
+        short = self.without(self.one_record(1), "Flow Duration")
+        for batch, position in (([self.one_record(0), short], 1), ([short, self.one_record(0)], 0)):
+            with self.subTest(position=position):
+                with self.assertRaisesRegex(
+                        SchemaError, r"1 required feature\(s\) missing: \['Flow Duration'\] "
+                                     rf"\(record\(s\) at position \[{position}\]\)") as caught:
+                    self.engine.predict(batch)
+                self.assertEqual(caught.exception.positions, (position,))
+                with self.assertRaises(SchemaError):
+                    self.engine.prepare_features(batch)
+
+    def test_several_records_missing_different_keys_are_all_named(self):
+        batch = [self.one_record(0), self.without(self.one_record(1), "Flow Duration"),
+                 self.one_record(2), self.without(self.one_record(3), "Idle Min")]
+        with self.assertRaisesRegex(SchemaError, r"\['Flow Duration', 'Idle Min'\].*\[1, 3\]") as caught:
+            self.engine.predict(batch)
+        self.assertEqual(caught.exception.positions, (1, 3))
+
+    def test_extra_key_record_mixed_with_a_complete_record_is_rejected(self):
+        for extra in ({"Label": "BENIGN"}, {"Source IP": "192.0.2.1"}, {"Flow Durationn": 1}):
+            with self.subTest(extra=extra):
+                with self.assertRaisesRegex(SchemaError, r"^Unexpected column\(s\).*position \[1\]"):
+                    self.engine.predict([self.one_record(0), {**self.one_record(1), **extra}])
+
+    def test_duplicate_names_after_stripping_are_rejected(self):
+        record = {**self.one_record(1), " Flow Duration ": 5}
+        with self.assertRaisesRegex(SchemaError, r"^Duplicated column names: \['Flow Duration'\].*\[1\]"):
+            self.engine.predict([self.one_record(0), record])
+
+    def test_names_are_normalised_per_record(self):
+        """Records spelling names with different spaces are each valid, so the batch is too."""
+        spaced = {f"  {k} ": v for k, v in self.one_record(1).items()}
+        result = self.engine.predict([self.one_record(0), spaced])
+        assert_frame_equal(result.reset_index(drop=True),
+                           self.engine.predict(self.features.iloc[[0, 1]]).reset_index(drop=True))
+
+    def test_optional_duplicate_copy_is_checked_per_record(self):
+        first = self.one_record(0)
+        with_copy = {**self.one_record(1), "Fwd Header Length.1": self.one_record(1)["Fwd Header Length"]}
+        result = self.engine.predict([first, with_copy])           # only one record supplies the copy
+        assert_frame_equal(result.reset_index(drop=True),
+                           self.engine.predict(self.features.iloc[[0, 1]]).reset_index(drop=True))
+        wrong = {**with_copy, "Fwd Header Length.1": with_copy["Fwd Header Length"] + 1}
+        with self.assertRaisesRegex(SchemaError, "differs"):
+            self.engine.predict([first, wrong])
+
+    def test_valid_records_with_supported_missing_values(self):
+        records = self.records(0, 1, 2, 3)
+        records[0]["Flow Duration"] = None
+        records[1]["Flow Duration"] = float("nan")
+        records[2]["Flow Duration"] = "NaN"
+        records[3]["Flow Bytes/s"] = "Infinity"
+        batch = self.engine.predict(records)
+        self.assertEqual(batch["imputed_feature_count"].tolist()[:3], [1, 1, 1])
+        singles = pd.concat([self.engine.predict([r]) for r in records], ignore_index=True)
+        assert_frame_equal(batch.reset_index(drop=True), singles)
+
+    def test_output_order_is_kept(self):
+        order = [7, 0, 42, 13, 0]
+        result = self.engine.predict(self.records(*order))
+        expected = self.expected.iloc[order]["_expected_class"].tolist()
+        self.assertEqual(result["predicted_class"].tolist(), expected)
+
+    def test_other_input_forms_are_unchanged(self):
+        record = self.one_record(5)
+        reference = self.engine.predict(self.features.iloc[[5]]).reset_index(drop=True)
+        for form in (record, pd.Series(record), (record,), [record], self.features.iloc[[5]]):
+            with self.subTest(form=type(form).__name__):
+                assert_frame_equal(self.engine.predict(form).reset_index(drop=True), reference)
+        with self.assertRaises(SchemaError):
+            self.engine.predict([])
+        with self.assertRaises(TypeError):
+            self.engine.predict([record, "not a dict"])
+
+    def test_masked_record_can_no_longer_be_allowed(self):
+        """The audit's confirmed case, through the (unchanged) Day 8 and Day 9 code."""
+        from src.security.ips_simulator import Enforcement, SimulatedIPS
+        from src.security.threat_assessment import Action, assess_records
+        benign = next(self.one_record(i) for i, c in enumerate(self.expected["_expected_class"])
+                      if c == BENIGN_LABEL)
+        short = self.without(benign, "Flow Duration")
+        decisions = assess_records(self.engine, [benign, short])
+        self.assertEqual(decisions[0].action, Action.ALLOW)
+        self.assertEqual(decisions[1].primary_reason, "INVALID_INPUT")
+        self.assertNotEqual(decisions[1].action, Action.ALLOW)
+        outcomes = SimulatedIPS(self.engine).process([benign, short], ["192.0.2.1", "192.0.2.2"])
+        self.assertEqual(outcomes[1].final_action, Action.REVIEW)
+        self.assertEqual(outcomes[1].enforcement, Enforcement.POLICY_REVIEW)
+
+
+class TestNumericValueRule(unittest.TestCase):
+    """numeric_values() is the single value rule shared by the engine and the dashboard."""
+
+    def test_rule(self):
+        from src.ml.prediction_engine import numeric_values
+        values = [80, 1.5, None, float("nan"), " 80 ", "1e3", "NaN", "nan", "Infinity", "-inf",
+                  "", "  ", "NA", "null", "None", "abc"]
+        converted, invalid = numeric_values(values)
+        self.assertEqual(invalid.tolist(), [False] * 10 + [True] * 6)
+        self.assertEqual(converted.iloc[4], 80)
+        self.assertEqual(converted.iloc[8], float("inf"))
+
+    def test_engine_messages_are_unchanged(self):
+        engine = PredictionEngine.__new__(PredictionEngine)        # the column check needs no model
+        with self.assertRaisesRegex(SchemaError, r"^Column 'x' contains non-numeric values, e.g. \['NA', 'y'\]$"):
+            engine._to_numeric_column("x", pd.Series([1, " NA ", "y"], dtype=object))
+        with self.assertRaisesRegex(SchemaError, "boolean"):
+            engine._to_numeric_column("x", pd.Series([1, True], dtype=object))
+
+
 if __name__ == "__main__":
     unittest.main()

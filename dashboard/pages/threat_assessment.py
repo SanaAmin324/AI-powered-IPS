@@ -107,9 +107,10 @@ def _analysis(processed, summary):
     with review_col:
         st.markdown("**Classes most often sent to policy REVIEW**")
         if summary["review_classes"]:
-            st.dataframe(pd.DataFrame({"Predicted class": list(summary["review_classes"]),
-                                       "REVIEW records": list(summary["review_classes"].values())}),
-                         hide_index=True, width="stretch")
+            st.dataframe(services.safe_table(pd.DataFrame({
+                "Predicted class": list(summary["review_classes"]),
+                "REVIEW records": list(summary["review_classes"].values())})),
+                hide_index=True, width="stretch")
         else:
             st.info("No record was sent to policy REVIEW in this batch.")
     with differs_col:
@@ -121,9 +122,9 @@ def _analysis(processed, summary):
         else:
             pairs = (changed.groupby(["policy_action", "final_action", "enforcement"]).size()
                      .reset_index(name="Records"))
-            st.dataframe(pairs.rename(columns={"policy_action": "Policy", "final_action": "Final",
-                                               "enforcement": "Enforcement"}),
-                         hide_index=True, width="stretch")
+            st.dataframe(services.safe_table(pairs.rename(columns={
+                "policy_action": "Policy", "final_action": "Final", "enforcement": "Enforcement"})),
+                hide_index=True, width="stretch")
 
 
 def _record_details(processed, position):
@@ -150,9 +151,9 @@ def _record_details(processed, position):
                     + (f" (priority **{policy['priority']}**)" if policy["priority"] else "") + "\n"
                     f"- Reason: `{policy['primary_reason']}`\n"
                     f"- Warning flags: {flags}")
-        st.info(policy["explanation"])
+        st.info(services.safe_explanation(policy["primary_reason"], policy["explanation"]))
         if policy["error"]:
-            st.error(f"Input error: {policy['error']}")
+            st.error(f"Input error: {services.safe_input_error(policy['error'])}")
     with enforce_col:
         st.markdown("**3. Simulated enforcement (Day 9)**")
         st.markdown(f"- Final action: **{enforcement['final_action']}**\n"
@@ -165,7 +166,7 @@ def _record_details(processed, position):
                        f"{enforcement['block_dropped_count']} dropped record(s).")
         st.caption(enforcement["description"])
         if enforcement["source_ip_error"]:
-            st.caption(f"IP error: {enforcement['source_ip_error']}")
+            st.caption(f"IP error: {services.safe_ip_error(enforcement['source_ip_error'])}")
     st.caption(model["score_note"].capitalize() + ".")
 
 
@@ -177,8 +178,8 @@ def _inspector(processed):
     if filtered.empty:
         st.info(f"No records match '{filter_name}' in this batch.")
         return
-    st.dataframe(filtered[list(TABLE_COLUMNS)].rename(columns=TABLE_COLUMNS), hide_index=True,
-                 width="stretch", height=260)
+    st.dataframe(services.safe_table(filtered[list(TABLE_COLUMNS)].rename(columns=TABLE_COLUMNS)),
+                 hide_index=True, width="stretch", height=260)
     rows = {int(row.position): row for row in filtered.itertuples()}
 
     def label(position):

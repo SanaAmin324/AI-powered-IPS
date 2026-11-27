@@ -29,9 +29,10 @@ def _system_status(state):
     engine_loaded = state.get("ips") is not None
     try:
         meta = services.metadata_summary()
-    except (OSError, KeyError, ValueError) as error:
+    except (OSError, KeyError, ValueError, TypeError):
         meta = None
-        st.error(f"The model metadata could not be read: {error}")
+        services.logger.exception("The model metadata could not be read")
+        st.error(services.METADATA_UNAVAILABLE_MESSAGE)
 
     model_col, version_col, classes_col = st.columns(3)
     model_col.metric("Model", "Loaded" if engine_loaded else "Unavailable")
@@ -71,13 +72,14 @@ def _event_log(state):
     st.subheader("Security event log")
     db_path = state.get("db_path", str(DEFAULT_DB_PATH))
     if not services.database_exists(db_path):
-        st.info(f"No event database exists yet (`{db_path}`). It is created when the first "
-                "processed batch is logged.")
+        st.info(f"No event database exists yet ({services.database_location(db_path)}). It is created "
+                "when the first processed batch is logged.")
         return None
     try:
         stats = services.get_statistics(db_path)
-    except EventStoreError as error:
-        st.error(f"The event database could not be read: {error}")
+    except EventStoreError:
+        services.logger.exception("Overview: event statistics could not be read")
+        st.error(services.database_error_message("The event database could not be read"))
         return None
 
     total, distinct, without_ip = st.columns(3)
@@ -90,14 +92,16 @@ def _event_log(state):
 
     try:
         rows = services.recent_events(db_path, limit=10)
-    except EventStoreError as error:
-        st.error(f"Recent events could not be read: {error}")
+    except EventStoreError:
+        services.logger.exception("Overview: recent events could not be read")
+        st.error(services.database_error_message("Recent events could not be read"))
         return stats
     table = pd.DataFrame(rows)[list(RECENT_EVENT_COLUMNS)]
     table["source_ip"] = table["source_ip"].map(services.label_ip)
     table["predicted_class"] = table["predicted_class"].fillna("(invalid input)")
     st.markdown("**Recent activity** (10 most recent events)")
-    st.dataframe(table.rename(columns=RECENT_EVENT_COLUMNS), hide_index=True, width="stretch")
+    st.dataframe(services.safe_table(table.rename(columns=RECENT_EVENT_COLUMNS)), hide_index=True,
+                 width="stretch")
     st.caption("Times are when events were **logged** (UTC), not when the traffic was captured: "
                "the dataset has no capture times. Documentation addresses are synthetic.")
     return stats
@@ -110,8 +114,9 @@ def _charts(state, stats, summary):
         if stats and stats["total_events"]:
             try:
                 frame = services.activity_over_time(state.get("db_path", str(DEFAULT_DB_PATH)))
-            except EventStoreError as error:
-                st.error(f"Activity could not be read: {error}")
+            except EventStoreError:
+                services.logger.exception("Overview: activity could not be read")
+                st.error(services.database_error_message("Activity could not be read"))
             else:
                 chart = frame.rename(columns={"final_ALLOW": "ALLOW", "final_BLOCK": "BLOCK",
                                               "final_REVIEW": "REVIEW"})

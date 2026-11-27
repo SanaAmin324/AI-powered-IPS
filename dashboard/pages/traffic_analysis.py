@@ -63,8 +63,13 @@ def _expected_input():
             "- Raw CIC-IDS2017 files are supported, including their duplicated "
             "**`Fwd Header Length`** column - but only if both copies are identical in every row.\n"
             f"- Limits: **{services.MAX_UPLOAD_BYTES // (1024 * 1024)} MB** and "
-            f"**{services.MAX_RECORDS:,} records**. Feature values are checked by the prediction "
-            "engine: invalid rows become REVIEW / INVALID_INPUT instead of being guessed.")
+            f"**{services.MAX_RECORDS:,} records**.\n"
+            "- Every row must have as many fields as the header; truncated rows and repeated header "
+            "rows are rejected, never repaired.\n"
+            "- Feature values must be numbers. An **empty cell** or **NaN** is a missing value and "
+            "**Infinity** is accepted (both are imputed, as in training); other text such as "
+            "`NA`, `null` or `None` is rejected. A file with any invalid row is **not processed** "
+            "at all - the CSV line numbers are listed.")
 
 
 def _limitations():
@@ -108,8 +113,17 @@ def _process(prepared, fingerprint):
     state = st.session_state
     try:
         processed = services.process_batch(state.ips, prepared)
-    except Exception as error:                       # shown to the user; nothing is stored
-        st.error(f"Processing failed; no result was stored: {type(error).__name__}: {error}")
+    except services.CSVValidationError as error:     # rejected before any processing (safe message)
+        st.error(f"The batch was not processed: {error}")
+        return
+    except Exception:
+        # Not an input problem, so it is a defect or environment failure. It is
+        # NOT hidden: the full traceback goes to the terminal (developer); the
+        # browser gets a safe message without internal details or values.
+        services.logger.exception("Unexpected error while processing a batch")
+        st.error("Processing failed; no result was stored and the session blocklist was not changed. "
+                 "An unexpected internal error occurred - technical details are in the terminal "
+                 "running Streamlit.")
         return
     state.processed_batches.append(processed)
     state.last_batch = processed
@@ -129,9 +143,18 @@ def _log_batch(run_id):
         batch_id = services.log_processed_batch(processed, state.log_tracker, state.db_path)
     except services.DuplicateLoggingError as error:
         state.traffic_log_message = ("warning", f"Not logged again: {error}")
-    except (EventStoreError, EventValidationError) as error:
-        state.traffic_log_message = ("error", f"Logging failed; the batch was NOT logged and can be retried: "
-                                              f"{error}")
+    except EventStoreError:                          # raw message can contain file paths
+        services.logger.exception("Event logging failed (database error)")
+        state.traffic_log_message = (
+            "error", "Logging failed; the batch was NOT logged and can be retried. The event database "
+                     "could not be written - it may be missing, locked by another program, read-only "
+                     "or incompatible. Technical details are in the terminal running Streamlit.")
+    except EventValidationError:                     # raw message can contain record values
+        services.logger.exception("Event logging failed (event validation)")
+        state.traffic_log_message = (
+            "error", "Logging failed; the batch was NOT logged and can be retried. The results did "
+                     "not pass the event log's consistency checks. Technical details are in the "
+                     "terminal running Streamlit.")
     else:
         state.traffic_log_message = (
             "success", f"{len(processed.outcomes):,} events were logged to the event database (batch ID "
@@ -151,7 +174,8 @@ def _logging_control(processed):
     st.button("Log this batch to the event database", key="traffic_log_batch",
               disabled=logged_batch_id is not None, on_click=_log_batch, args=(processed.run_id,))
     st.caption(f"Writes the {len(processed.outcomes):,} results of run `{processed.run_id[:8]}` to "
-               f"`{state.db_path}` in one transaction. Nothing is logged automatically.")
+               f"{services.database_location(state.db_path)} in one transaction. Nothing is logged "
+               "automatically.")
 
 
 def _summary_metrics(processed):
@@ -182,11 +206,11 @@ def _results_table(processed):
     columns = [c for c in RESULT_COLUMNS if c in table.columns]
     shown = table[columns].rename(columns=RESULT_COLUMNS)
     st.markdown(f"**Results** (first {min(PREVIEW_ROWS, len(shown))} of {len(shown):,} records)")
-    st.dataframe(shown.head(PREVIEW_ROWS), hide_index=True, width="stretch")
+    st.dataframe(services.safe_table(shown.head(PREVIEW_ROWS)), hide_index=True, width="stretch")
     st.caption("Scores are **uncalibrated** model scores (0-1), not probabilities.")
     with st.expander(f"Show all {len(shown):,} records and every policy field"):
-        st.dataframe(table, hide_index=True, width="stretch")
-        st.download_button("Download results as CSV", data=table.to_csv(index=False).encode("utf-8"),
+        st.dataframe(services.safe_table(table), hide_index=True, width="stretch")
+        st.download_button("Download results as CSV", data=services.export_csv(table),
                            file_name=f"traffic_results_{processed.run_id[:8]}.csv", mime="text/csv",
                            key=f"download_{processed.run_id}")
 
@@ -212,7 +236,7 @@ def _charts(processed, known_classes):
         if comparison["labels_outside_model_classes"]:
             st.warning("Labels outside the model's classes (the model can never predict these): "
                        + ", ".join(comparison["labels_outside_model_classes"]))
-        st.dataframe(comparison["crosstab"], width="stretch")
+        st.dataframe(services.safe_table(comparison["crosstab"]), width="stretch")   # labels = row index
 
 
 def _history():
@@ -221,7 +245,7 @@ def _history():
     if history.empty:
         st.caption("No batches processed in this session yet.")
         return
-    st.dataframe(history, hide_index=True, width="stretch")
+    st.dataframe(services.safe_table(history), hide_index=True, width="stretch")
     st.caption("Kept in memory for this browser session only. Logging to the SQLite event log is a "
                "separate step.")
 
@@ -254,7 +278,7 @@ def render():
             mode = _choose_ip_mode(columns)
             try:
                 prepared = services.validate_csv(data, state.ips.engine.feature_columns,
-                                                 synthetic_ip_mode=mode)
+                                                 synthetic_ip_mode=mode, engine=state.ips.engine)
             except services.CSVValidationError as error:
                 st.error(f"The file cannot be used: {error}")
                 prepared = None

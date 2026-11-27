@@ -354,10 +354,13 @@ class TestEventLoggingControl(TrafficPageTestCase):
         from src.database.event_store import EventStoreError
         batch = self.process_single()
         with mock.patch("src.database.event_store.SQLiteEventStore.log_outcomes",
-                        side_effect=EventStoreError("database is locked")):
+                        side_effect=EventStoreError(r"database is locked: C:\secret\logs\ips_events.db")), \
+                self.assertLogs("aiips.dashboard", "ERROR") as logged:
             self.click_log()
         self.assertIn("Logging failed; the batch was NOT logged", self.texts("error"))
-        self.assertIn("database is locked", self.texts("error"))
+        self.assertIn("locked by another program", self.texts("error"))      # safe explanation
+        self.assertNotIn("secret", self.texts("error"))                      # raw message not shown
+        self.assertIn(r"C:\secret\logs", "\n".join(logged.output))           # but kept for developers
         self.assertEqual(self.texts("success").count("events were logged"), 0)
         self.assertIsNone(self.app.session_state["log_tracker"].batch_id_for(batch.run_id))
         self.assertEqual(self.stored_count(), 0)
@@ -365,6 +368,22 @@ class TestEventLoggingControl(TrafficPageTestCase):
         self.click_log()
         self.assertIn("50 events were logged", self.texts("success"))
         self.assertEqual(self.stored_count(), 50)
+
+    def test_event_validation_failure_is_safe_and_retryable(self):
+        from src.event_logging.events import EventValidationError
+        batch = self.process_single()
+        with mock.patch("src.database.event_store.SQLiteEventStore.log_outcomes",
+                        side_effect=EventValidationError("unsupported record ID value 'SECRET-ID'")), \
+                self.assertLogs("aiips.dashboard", "ERROR") as logged:
+            self.click_log()
+        errors = self.texts("error")
+        self.assertIn("Logging failed; the batch was NOT logged and can be retried", errors)
+        self.assertIn("consistency checks", errors)
+        self.assertNotIn("SECRET", errors)
+        self.assertIn("SECRET-ID", "\n".join(logged.output))
+        self.assertIsNone(self.app.session_state["log_tracker"].batch_id_for(batch.run_id))
+        self.assertEqual(self.stored_count(), 0)
+        self.assertFalse(self.log_button().disabled)                    # retry possible
 
     def test_missing_database_folder_is_reported(self):
         self.app.session_state["db_path"] = str(Path(self.tmp.name) / "missing" / "events.db")
@@ -421,6 +440,117 @@ class TestOverviewStillWorks(TrafficPageTestCase):
             self.assertEqual(values[action], str(summary["final_actions"][action]))
         self.assertEqual(values["Blocked IPs"], "1")
         self.assertEqual(values["Events logged"], "0")
+
+
+class TestRejectedUploads(TrafficPageTestCase):
+    """Stage 13.2: malformed or invalid files are rejected before processing."""
+
+    def assertRejectedBeforeProcessing(self, data, expected_text):
+        self.upload(data)
+        self.assertIn(expected_text, self.texts("error"))
+        self.assertIn("Nothing was processed", self.texts("error"))
+        self.assertNotIn("Process batch", [b.label for b in self.app.button])   # no way to process
+        self.assertEqual(self.batches, [])
+        self.assertIsNone(self.app.session_state["last_batch"])
+        self.assertEqual(len(self.app.session_state["ips"].blocklist), 0)
+
+    def test_truncated_row_is_rejected(self):
+        lines = csv_bytes(FEATURES).decode().splitlines()
+        lines[1] = ",".join(lines[1].split(",")[:-2])
+        self.assertRejectedBeforeProcessing(("\n".join(lines) + "\n").encode(), "line 2 has 75 field(s)")
+
+    def test_repeated_header_row_is_rejected(self):
+        lines = csv_bytes(FEATURES).decode().splitlines()
+        lines.insert(20, lines[0])
+        self.assertRejectedBeforeProcessing(("\n".join(lines) + "\n").encode(), "repeat the header row")
+
+    def test_text_values_are_rejected(self):
+        frame = FEATURES.astype(object)
+        frame.loc[0, "Flow Duration"] = "NA"
+        self.assertRejectedBeforeProcessing(csv_bytes(frame), "line 2: 'Flow Duration'")
+
+    def test_record_without_values_is_rejected(self):
+        frame = FEATURES.astype(object)
+        frame.loc[3, :] = ""
+        self.assertRejectedBeforeProcessing(csv_bytes(frame), "no usable feature value")
+
+    def test_rejection_at_processing_stores_nothing(self):
+        self.upload(csv_bytes(FEATURES))
+        self.choose_mode("single")
+        with mock.patch("dashboard.services.process_batch",
+                        side_effect=sv.CSVValidationError("line 9 rejected. Nothing was processed.")):
+            self.click_process()
+        self.assertIn("The batch was not processed: line 9 rejected", self.texts("error"))
+        self.assertEqual(self.batches, [])
+        self.assertEqual(len(self.app.session_state["ips"].blocklist), 0)
+
+    def test_valid_file_with_empty_cells_is_still_processed(self):
+        self.upload(csv_bytes(FEATURES))                             # the fixture has empty cells
+        self.choose_mode("unique")
+        self.click_process()
+        self.assertEqual(len(self.batches), 1)
+        self.assertEqual(len(self.batches[0].outcomes), 50)
+
+    def test_unexpected_processing_error_is_logged_but_not_shown(self):
+        self.upload(csv_bytes(FEATURES))
+        self.choose_mode("single")
+        with mock.patch("dashboard.services.process_batch",
+                        side_effect=RuntimeError(r"SECRET-DETAIL at C:\secret\path.py")), \
+                self.assertLogs("aiips.dashboard", "ERROR") as logged:
+            self.click_process()
+        errors = self.texts("error")
+        self.assertIn("Processing failed; no result was stored", errors)
+        self.assertIn("terminal running Streamlit", errors)
+        for leaked in ("SECRET", "secret", "RuntimeError", "Traceback"):
+            self.assertNotIn(leaked, errors)
+        self.assertIn("SECRET-DETAIL", "\n".join(logged.output))           # diagnosable by the developer
+        self.assertEqual(self.batches, [])
+
+    def test_download_uses_the_formula_safe_export(self):
+        self.upload(csv_bytes(FEATURES.assign(record_id=["=1+1"] + [f"f{i}" for i in range(1, 50)])))
+        self.choose_mode("unique")
+        with mock.patch("dashboard.services.export_csv", wraps=sv.export_csv) as export:
+            self.click_process()
+        self.assertGreaterEqual(export.call_count, 1)
+        self.assertIn("'=1+1", sv.export_csv(export.call_args.args[0]).decode("utf-8"))
+        self.assertEqual(self.batches[0].outcomes[0].record_id, "=1+1")      # session data unchanged
+
+    def test_tables_given_to_streamlit_are_formula_safe_copies(self):
+        # CSV record IDs are stripped by validate_csv(), so all four prefixes are tested directly here;
+        # leading whitespace / control characters are covered in test_dashboard_services.TestSafeTable.
+        frame = FEATURES.assign(record_id=["=1+1", "+2", "-3", "@x"] + [f"f{i}" for i in range(4, 50)],
+                                source_ip=["SECRET-IP"] + ["192.0.2.20"] * 49,
+                                Label=["=SUM(1)"] + list(LABELS[1:]))
+        self.upload(csv_bytes(frame))
+        self.click_process()
+        preview, full = self.app.dataframe[0].value, self.app.dataframe[1].value
+        self.assertEqual(preview["Record ID"].tolist()[:5], ["'=1+1", "'+2", "'-3", "'@x", "f4"])
+        self.assertEqual(full["record_id"].tolist()[:4], ["'=1+1", "'+2", "'-3", "'@x"])
+        self.assertEqual(full["source_ip_error"].iloc[0],
+                         "not a valid IPv4 or IPv6 address (the submitted value is not shown)")
+        self.assertEqual(full["malicious_score"].dtype.kind, "f")                    # numbers stay numbers
+        crosstab = next(d.value for d in self.app.dataframe if "'=SUM(1)" in list(d.value.index))
+        self.assertGreater(crosstab.to_numpy().sum(), 0)
+        shown = " ".join(d.value.to_csv() for d in self.app.dataframe)
+        self.assertNotIn("SECRET", shown)
+        batch = self.batches[0]                                                       # session data unchanged
+        self.assertEqual([o.record_id for o in batch.outcomes[:4]], ["=1+1", "+2", "-3", "@x"])
+        self.assertEqual(batch.prepared.labels[0], "=SUM(1)")
+        self.assertIn("SECRET-IP", batch.outcomes[0].source_ip_error)
+
+    def test_logging_caption_shows_no_database_path(self):
+        self.upload(csv_bytes(FEATURES))
+        self.choose_mode("single")
+        self.click_process()
+        captions = self.texts("caption")
+        self.assertIn("a custom event database location", captions)
+        self.assertNotIn(str(self.db), captions)
+        self.assertNotIn(self.tmp.name, captions)
+
+    def test_expected_input_explains_the_rule(self):
+        text = " ".join(m.value for m in self.app.markdown)
+        self.assertIn("truncated rows and repeated header rows are rejected", text)
+        self.assertIn("`NA`, `null` or `None` is rejected", text)
 
 
 if __name__ == "__main__":

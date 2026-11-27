@@ -24,10 +24,26 @@ Uploaded CSV files
       record_id  - passed separately to the IPS
 * The remaining columns must be exactly the 77 model features (any order).
   Missing or unexpected columns are reported; nothing is fabricated, dropped
-  or renamed. Raw CIC-IDS2017 files contain the duplicated header
-  "Fwd Header Length" and must have that duplicate removed first.
-* Feature VALUES are checked by the existing PredictionEngine: invalid rows
-  become REVIEW / INVALID_INPUT outcomes instead of being silently accepted.
+  or renamed.
+* Every row must have exactly as many fields as the header. A truncated (or
+  over-long) row is NOT padded or dropped: the whole file is rejected, with
+  its CSV line numbers. A row that repeats the header (common when
+  CIC-IDS2017 files are concatenated) is rejected the same way - it is never
+  treated as traffic.
+* Feature VALUES follow the prediction engine's own rule
+  (src.ml.prediction_engine.numeric_values), screened for every cell before
+  any processing:
+      empty cell                 -> missing value (imputed by the model, as in
+                                    training; > 2 per record -> REVIEW)
+      "NaN"                      -> missing value
+      numbers, "Infinity", "inf" -> accepted (infinities become missing)
+      any other text, including "NA", "null", "None" or spaces only
+                                 -> invalid: the whole file is rejected,
+                                    listing CSV line numbers and columns
+  A rejected file is never processed: no record is assessed, no blocklist
+  change is made and nothing can be logged. (An empty CSV cell is the only
+  way CSV can express a missing number; it is passed to the engine as a
+  missing value, not as the text "", which the engine rejects.)
 
 Source IPs
 ----------
@@ -55,6 +71,11 @@ import csv
 import io
 import ipaddress
 import json
+import logging
+import pickle
+import re
+import traceback
+import unicodedata
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -63,13 +84,17 @@ from pathlib import Path
 import pandas as pd
 
 from src.database.event_store import DEFAULT_DB_PATH, SQLiteEventStore
-from src.ml.prediction_engine import DEFAULT_METADATA_PATH, PredictionEngine
+from src.event_logging.events import INVALID_INPUT_REASON
+from src.ml.prediction_engine import DEFAULT_METADATA_PATH, PredictionEngine, SchemaError, numeric_values
 from src.security.ip_blocklist import BlocklistConfig, InvalidIPError, SimulatedBlocklist, canonical_ip
 from src.security.ips_simulator import Enforcement, SimulatedIPS, outcomes_to_frame
 from src.security.threat_assessment import PolicyConfig
 
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_RECORDS = 5_000
+MAX_LISTED_ROWS = 10                      # rows named in a rejection message
+MAX_LISTED_NAMES = 20                     # column names named in a rejection message
+MAX_NAME_LENGTH = 100                     # longer submitted names are truncated
 LABEL_COLUMN = "Label"
 SOURCE_IP_COLUMN = "source_ip"
 RECORD_ID_COLUMN = "record_id"
@@ -102,8 +127,16 @@ IP_ORIGIN_LABELS = {
 }
 
 
+# Developer diagnostics go to the terminal running Streamlit (standard logging);
+# the browser only ever shows the short, safe messages defined in this module.
+logger = logging.getLogger("aiips.dashboard")
+
+
 class CSVValidationError(ValueError):
-    """The uploaded CSV cannot be used (the message explains why)."""
+    """The uploaded CSV cannot be used (the message explains why).
+
+    Messages are safe to show: they name CSV line numbers and column names
+    (truncated), never cell values, file paths or raw exception text."""
 
 
 class DuplicateLoggingError(RuntimeError):
@@ -152,9 +185,70 @@ def metadata_summary(metadata=None):
 # Engine and per-session IPS
 # --------------------------------------------------------------------------
 
+class ModelArtifactError(Exception):
+    """The model file could not be unpickled (damaged or incompatible artifact)."""
+
+
+# Python's unpickler can raise these for a damaged or incompatible file (see the
+# pickle documentation). They are also typical programming errors, so they
+# count as an ARTIFACT failure only if raised inside the pickle/joblib reader.
+_UNPICKLING_ONLY_ERRORS = (AttributeError, IndexError, OverflowError)
+_UNPICKLING_MODULES = ("pickle", "_pickle", "joblib")
+
+
+def _raised_while_unpickling(error):
+    """True only if the error was raised while pickle/joblib code was running.
+
+    The traceback of an exception caught in load_engine() lists exactly the
+    frames from load_engine() down to the line that raised it. A pickle or
+    joblib frame is therefore in that list only if joblib.load() was still
+    running at that moment - i.e. the file was being read. An error raised
+    after joblib.load() returned (e.g. in PredictionEngine's own checks) or
+    before it was called has no such frame and is NOT classified as an
+    artifact failure. Module names are matched exactly on their top-level
+    package ("pickle", "_pickle", "joblib"), so e.g. "pickletools" or
+    "myapp.pickle_utils" never match. No traceback -> False (propagate).
+    """
+    for frame, _ in traceback.walk_tb(error.__traceback__):
+        module = frame.f_globals.get("__name__", "")
+        if module.split(".")[0] in _UNPICKLING_MODULES:
+            return True
+    return False
+
+
 def load_engine():
-    """Load the saved Day 7 model (checksum-verified). Never trains anything."""
-    return PredictionEngine()
+    """Load the saved Day 7 model (checksum-verified). Never trains anything.
+
+    An AttributeError / IndexError / OverflowError raised while joblib/pickle
+    reads the model file is re-raised as ModelArtifactError (chained, so the
+    original stays in the log); the same error raised anywhere else is a bug
+    and propagates unchanged.
+    """
+    try:
+        return PredictionEngine()
+    except _UNPICKLING_ONLY_ERRORS as error:
+        if _raised_while_unpickling(error):
+            raise ModelArtifactError("the model file could not be unpickled") from error
+        raise
+
+
+# Failures that mean "the saved model or its metadata cannot be used" (the same
+# set as the API's startup, plus ImportError for an artifact that needs a
+# package that is not installed, and ModelArtifactError above).
+# ModelIntegrityError is reported separately. Anything else - e.g. an
+# AttributeError or NameError from a code bug - is NOT caught: it stays visible
+# as an error, with details in the terminal only.
+MODEL_LOAD_ERRORS = (OSError, ValueError, KeyError, TypeError, EOFError,
+                     pickle.UnpicklingError, ImportError, ModelArtifactError)
+MODEL_INTEGRITY_MESSAGE = (
+    "The saved model failed its integrity check (the model file does not match the checksum in "
+    "its metadata), so it was not loaded. Restore the original files in the project's models "
+    "folder and restart the dashboard. Technical details are in the terminal running Streamlit.")
+MODEL_UNAVAILABLE_MESSAGE = (
+    "The saved model could not be loaded: a model or metadata file is missing, unreadable, damaged "
+    "or incompatible with the installed packages. Check the project's models folder and the "
+    "installed requirements, then restart the dashboard. Technical details are in the terminal "
+    "running Streamlit.")
 
 
 def create_session_ips(engine, policy_config=None, blocklist_config=None, clock=None):
@@ -232,6 +326,7 @@ class PreparedBatch:
     missing_source_ip_count: int
     removed_columns: tuple
     notes: tuple = ()
+    csv_lines: tuple | None = None  # CSV line number of each record (header = line 1)
 
     @property
     def record_count(self):
@@ -257,11 +352,81 @@ def _read_bytes(source):
     raise TypeError("CSV input must be bytes or a file-like object")
 
 
-def _text_column(data, raw_name):
-    """Read one column as plain text (empty cells -> None), without any type guessing."""
-    values = pd.read_csv(io.BytesIO(data), usecols=[raw_name], dtype=str,
-                         keep_default_na=False, encoding="utf-8-sig")[raw_name]
-    return [None if value.strip() == "" else value.strip() for value in values]
+def _safe_names(names):
+    """Column names for a message: at most MAX_LISTED_NAMES, each at most
+    MAX_NAME_LENGTH characters (the same rule as the API's error details)."""
+    shown = [name if len(name) <= MAX_NAME_LENGTH else name[:MAX_NAME_LENGTH] + "..."
+             for name in names[:MAX_LISTED_NAMES]]
+    more = f" and {len(names) - MAX_LISTED_NAMES:,} more" if len(names) > MAX_LISTED_NAMES else ""
+    return f"{shown}{more}"
+
+
+def _listed(items, total=None):
+    """'a; b; c' for at most MAX_LISTED_ROWS items, with a '(N in total)' suffix if cut."""
+    total = len(items) if total is None else total
+    text = "; ".join(items[:MAX_LISTED_ROWS])
+    return text + (f" ... ({total:,} in total)" if total > MAX_LISTED_ROWS else "")
+
+
+def _scan_rows(text, header, max_records):
+    """Read every data row as plain text, checking its STRUCTURE.
+
+    Returns (rows, lines): the rows' fields as text (never converted or
+    guessed) and the CSV line number of each row. Completely empty lines are
+    skipped (they contain no record). Rejected - never padded, cut or dropped:
+    * rows whose field count differs from the header (truncated / over-long)
+    * rows that repeat the header (e.g. concatenated CIC-IDS2017 files)
+    Rows beyond max_records are counted but not kept, to bound memory use.
+    """
+    reader = csv.reader(io.StringIO(text, newline=""))
+    stripped_header = [name.strip() for name in header]
+    rows, lines, wrong_length, repeated_header = [], [], [], []
+    count = 0
+    try:
+        next(reader)                                       # the header itself
+        for row in reader:
+            if not row:
+                continue                                   # empty line: no record
+            count += 1
+            if count > max_records:
+                continue                                   # counted only
+            line = reader.line_num
+            if len(row) != len(header):
+                wrong_length.append(f"line {line} has {len(row)} field(s)")
+            elif [field.strip() for field in row] == stripped_header:
+                repeated_header.append(f"line {line}")
+            rows.append(row)
+            lines.append(line)
+    except csv.Error:
+        raise CSVValidationError(f"The CSV could not be parsed near line {reader.line_num} (malformed "
+                                 "quoting or an over-long field). Nothing was processed.") from None
+
+    if count == 0:
+        raise CSVValidationError("The file has a header but no records.")
+    if count > max_records:
+        raise CSVValidationError(f"The file has {count:,} records; the limit is {max_records:,}.")
+    if wrong_length:
+        raise CSVValidationError(
+            f"{len(wrong_length):,} row(s) do not have the {len(header)} fields of the header "
+            f"(truncated or damaged rows are not repaired): {_listed(wrong_length)}. "
+            "Nothing was processed.")
+    if repeated_header:
+        raise CSVValidationError(
+            f"{len(repeated_header):,} row(s) repeat the header row (as happens when CSV files are "
+            f"joined) and are not traffic records: {_listed(repeated_header)}. Remove them and "
+            "upload again. Nothing was processed.")
+    return rows, lines
+
+
+def _text_values(frame, position):
+    """One column as plain text (surrounding spaces stripped, empty -> None)."""
+    return [value.strip() or None for value in frame[position]]
+
+
+def _missing_if_empty(values):
+    """An EMPTY cell is CSV's only way to express a missing number -> None.
+    Every other cell (including spaces only) is passed to the engine as text."""
+    return values.where(values != "", None)
 
 
 def _read_header(data, max_bytes=MAX_UPLOAD_BYTES):
@@ -277,14 +442,15 @@ def _read_header(data, max_bytes=MAX_UPLOAD_BYTES):
         raise CSVValidationError("The file is not valid UTF-8 text.") from None
     try:
         header = next(csv.reader(io.StringIO(text, newline="")), None)   # handles \n and \r\n
-    except csv.Error as error:
-        raise CSVValidationError(f"The header row could not be read: {error}") from None
+    except csv.Error:
+        raise CSVValidationError("The header row could not be read (malformed quoting or an "
+                                 "over-long field).") from None
     if not header or all(not name.strip() for name in header):
         raise CSVValidationError("The file has no header row.")
     stripped = [name.strip() for name in header]
     if any(name == "" for name in stripped):
         raise CSVValidationError("The header contains an empty column name.")
-    return header, stripped
+    return header, stripped, text
 
 
 def csv_header_columns(source, max_bytes=MAX_UPLOAD_BYTES):
@@ -297,7 +463,8 @@ def csv_header_columns(source, max_bytes=MAX_UPLOAD_BYTES):
 
 
 def validate_csv(source, feature_columns, simulate_documentation_ips=False,
-                 max_bytes=MAX_UPLOAD_BYTES, max_records=MAX_RECORDS, synthetic_ip_mode=None):
+                 max_bytes=MAX_UPLOAD_BYTES, max_records=MAX_RECORDS, synthetic_ip_mode=None,
+                 engine=None):
     """Validate an uploaded CSV and prepare it for SimulatedIPS.process().
 
     feature_columns   : the model's 77 feature names (engine.feature_columns or
@@ -305,16 +472,21 @@ def validate_csv(source, feature_columns, simulate_documentation_ips=False,
     synthetic_ip_mode : None, "single" or "unique" - only used when the CSV has
                         no source_ip column
     simulate_documentation_ips : older flag, the same as synthetic_ip_mode="single"
-    Raises CSVValidationError with a readable message.
+    engine            : optional PredictionEngine. When given, its own
+                        prepare_features() also checks the finished batch
+                        (e.g. records with no usable value at all).
+    Raises CSVValidationError with a readable message. A file that is
+    returned is guaranteed to pass the engine's validation as one batch, so
+    processing never falls back to slow record-by-record assessment.
     """
     synthetic_mode = _resolve_synthetic_mode(synthetic_ip_mode, simulate_documentation_ips)
     data = _read_bytes(source)
-    header, stripped = _read_header(data, max_bytes)
+    header, stripped, text = _read_header(data, max_bytes)
     counts = {name: stripped.count(name) for name in stripped}
     duplicates = sorted(name for name, n in counts.items()
                         if n > 1 and not (name == KNOWN_DUPLICATE_COLUMN and n == 2))
     if duplicates:
-        raise CSVValidationError(f"Duplicate column names: {duplicates}")
+        raise CSVValidationError(f"Duplicate column names: {_safe_names(duplicates)}")
     # The known raw CIC-IDS2017 duplicate: keep the first copy, check the second later
     duplicate_pair = [i for i, name in enumerate(stripped) if name == KNOWN_DUPLICATE_COLUMN]
     drop_position = duplicate_pair[1] if len(duplicate_pair) == 2 else None
@@ -332,44 +504,55 @@ def validate_csv(source, feature_columns, simulate_documentation_ips=False,
         if missing:
             parts.append(f"{len(missing)} missing model feature(s): {missing}")
         if unexpected:
-            parts.append(f"{len(unexpected)} unexpected column(s): {unexpected}")
+            parts.append(f"{len(unexpected)} unexpected column(s): {_safe_names(unexpected)}")
         raise CSVValidationError("The columns do not match the model. " + "; ".join(parts))
 
-    # -- rows ----------------------------------------------------------------
-    try:
-        frame = pd.read_csv(io.BytesIO(data), encoding="utf-8-sig")
-    except (pd.errors.ParserError, pd.errors.EmptyDataError, ValueError) as error:
-        raise CSVValidationError(f"The CSV could not be parsed: {error}") from None
-    if len(frame) == 0:
-        raise CSVValidationError("The file has a header but no records.")
-    if len(frame) > max_records:
-        raise CSVValidationError(f"The file has {len(frame):,} records; the limit is {max_records:,}.")
+    # -- rows: structure first (every row read as plain text, nothing guessed) --
+    rows, lines = _scan_rows(text, header, max_records)
+    frame = pd.DataFrame(rows, columns=range(len(header)), dtype=object)   # columns = positions
+    position_of = {name: i for i, name in enumerate(stripped) if i != drop_position}
+
+    # -- feature values: the engine's own rule, for every cell at once -------
+    checked = [(name, position_of[name]) for name in expected]
+    if drop_position is not None:
+        checked.append((f"{KNOWN_DUPLICATE_COLUMN} (second copy)", drop_position))
+    numbers, bad_columns = {}, {}
+    for name, position in checked:
+        converted, invalid = numeric_values(_missing_if_empty(frame[position]))
+        numbers[position] = converted
+        for row in invalid.to_numpy().nonzero()[0]:
+            bad_columns.setdefault(int(row), []).append(name)
+    if bad_columns:
+        described = [f"line {lines[row]}: {', '.join(repr(c) for c in columns[:3])}"
+                     + (f" and {len(columns) - 3} more" if len(columns) > 3 else "")
+                     for row, columns in sorted(bad_columns.items())]
+        raise CSVValidationError(
+            f"{len(bad_columns):,} record(s) contain feature values that are not numbers: "
+            f"{_listed(described)}. Use an empty cell or NaN for a missing value; text such as NA, "
+            "null or None is not accepted. Nothing was processed.")
 
     notes = []
-    frame.columns = range(len(header))                    # positions (pandas renames duplicates)
     if drop_position is not None:
-        first, second = frame[duplicate_pair[0]], frame[drop_position]
+        first, second = numbers[duplicate_pair[0]], numbers[drop_position]
         same = (first == second) | (first.isna() & second.isna())     # NaN == NaN counts as equal
         if not same.all():
-            row = int((~same).to_numpy().argmax()) + 1
+            row = int((~same).to_numpy().argmax())
             raise CSVValidationError(
                 f"The two '{KNOWN_DUPLICATE_COLUMN}' columns differ (first difference in data row "
-                f"{row}); only identical copies can be merged.")
-        frame = frame.drop(columns=[drop_position])
+                f"{row + 1}, CSV line {lines[row]}); only identical copies can be merged.")
         notes.append(f"The duplicated '{KNOWN_DUPLICATE_COLUMN}' column (identical in every row, "
                      "as in raw CIC-IDS2017 files) was reduced to one copy.")
-    frame.columns = kept_names
     labels = None
     if LABEL_COLUMN in raw_by_name:
-        labels = tuple(_text_column(data, raw_by_name[LABEL_COLUMN]))
+        labels = tuple(_text_values(frame, position_of[LABEL_COLUMN]))
         notes.append("The Label column was removed from the model input (shown for comparison only).")
 
     record_ids = None
     if RECORD_ID_COLUMN in raw_by_name:
-        record_ids = tuple(_text_column(data, raw_by_name[RECORD_ID_COLUMN]))
+        record_ids = tuple(_text_values(frame, position_of[RECORD_ID_COLUMN]))
 
     if SOURCE_IP_COLUMN in raw_by_name:                   # CSV values always win
-        source_ips = tuple(_text_column(data, raw_by_name[SOURCE_IP_COLUMN]))
+        source_ips = tuple(_text_values(frame, position_of[SOURCE_IP_COLUMN]))
         ip_mode = IP_MODE_CSV
         if synthetic_mode:
             notes.append("The CSV provides source_ip values, so no synthetic IPs were assigned.")
@@ -404,7 +587,10 @@ def validate_csv(source, feature_columns, simulate_documentation_ips=False,
         notes.append(f"{missing_ips} missing and {invalid_ips} invalid source IP value(s): "
                      "those records will be sent to REVIEW.")
 
-    features = frame.drop(columns=removed).reset_index(drop=True)
+    # The model input: the converted feature numbers only, in the file's column order
+    features = pd.DataFrame({name: numbers[position_of[name]] for name in present_features})
+    if engine is not None:
+        _check_with_engine(engine, features, lines)
     return PreparedBatch(
         features=features,
         source_ips=source_ips,
@@ -415,7 +601,30 @@ def validate_csv(source, feature_columns, simulate_documentation_ips=False,
         missing_source_ip_count=missing_ips,
         removed_columns=tuple(removed),
         notes=tuple(notes),
+        csv_lines=tuple(lines),
     )
+
+
+def _check_with_engine(engine, features, lines=None):
+    """Final check of the whole batch with the engine's own prepare_features().
+
+    Catches what single cells cannot show, e.g. a record whose values are ALL
+    missing. Raises CSVValidationError (with CSV line numbers when known)."""
+    try:
+        engine.prepare_features(features)
+    except SchemaError as error:
+        if error.positions and lines is not None:
+            where = _listed([f"line {lines[p]}" for p in error.positions])
+        elif error.positions:
+            where = _listed([f"data row {p + 1}" for p in error.positions])
+        else:
+            where = None
+        reason = ("have no usable feature value (every feature is missing or infinite)"
+                  if "no usable feature values" in str(error) else "were rejected by the prediction engine")
+        raise CSVValidationError(
+            (f"{len(error.positions):,} record(s) {reason}: {where}. " if where else
+             "The records were rejected by the prediction engine. ")
+            + "Nothing was processed.") from None
 
 
 # --------------------------------------------------------------------------
@@ -432,13 +641,178 @@ class ProcessedBatch:
 
 
 def process_batch(ips, prepared):
-    """Run the existing IPS on a validated batch. Record order is preserved."""
+    """Run the existing IPS on a validated batch. Record order is preserved.
+
+    The engine validates the whole batch first; if it rejects the batch,
+    CSVValidationError is raised and NOTHING is processed (no assessment, no
+    blocklist change). The simulator is therefore never given a batch that
+    would need Day 8's slow record-by-record fallback.
+    """
     if not isinstance(prepared, PreparedBatch):
         raise TypeError("prepared must be a PreparedBatch from validate_csv()")
+    _check_with_engine(ips.engine, prepared.features, prepared.csv_lines)
     record_ids = None if prepared.record_ids is None else list(prepared.record_ids)
     outcomes = ips.process(prepared.features, list(prepared.source_ips), record_ids=record_ids)
     return ProcessedBatch(run_id=uuid.uuid4().hex, processed_at=datetime.now(timezone.utc),
                           prepared=prepared, outcomes=tuple(outcomes))
+
+
+# --------------------------------------------------------------------------
+# Safe user-facing text (Stage 13.3). Raw exception messages can contain file
+# paths, SQLite details or submitted values; pages show these texts instead
+# and write the full exception to the terminal with logger.exception().
+# --------------------------------------------------------------------------
+
+METADATA_UNAVAILABLE_MESSAGE = (
+    "The model metadata could not be read: the metadata file is missing, damaged or incompatible. "
+    "Technical details are in the terminal running Streamlit.")
+INVALID_INPUT_EXPLANATION = ("The record could not be assessed: its features do not match the "
+                             "model's input schema.")
+
+
+def database_error_message(what):
+    """Safe text for an EventStoreError (its own message can contain the database path)."""
+    return (f"{what}: the event database could not be used - it may be corrupt or incompatible, "
+            "locked by another program or read-only. Nothing was changed. Technical details are in "
+            "the terminal running Streamlit.")
+
+
+def safe_explanation(primary_reason, explanation):
+    """The policy explanation to display. For INVALID_INPUT the Day 8 text embeds
+    the engine's message (which can quote submitted values), so a fixed text is
+    used instead - the same rule as the API."""
+    return INVALID_INPUT_EXPLANATION if primary_reason == INVALID_INPUT_REASON else explanation
+
+
+_COLUMN_VALUE_ERROR = re.compile(r"^Column '(?P<name>.*?)' contains (?P<kind>boolean|non-numeric) values")
+
+
+def safe_input_error(error_text):
+    """Short description of a stored engine error, WITHOUT the submitted values."""
+    if not error_text:
+        return None
+    text = str(error_text)
+    match = _COLUMN_VALUE_ERROR.match(text)
+    if match:
+        name = match["name"][:MAX_NAME_LENGTH]
+        return f"Column '{name}' contains {match['kind']} values (the values are not shown)."
+    for marker, description in (("required feature(s) missing", "Required model features are missing."),
+                                ("Unexpected column", "The record has columns the model does not use."),
+                                ("Duplicated column names", "The record has duplicated feature names."),
+                                ("no usable feature values", "The record has no usable feature value."),
+                                ("differs from", "The two 'Fwd Header Length' copies differ.")):
+        if marker in text:
+            return description
+    return "The record's features did not pass the prediction engine's validation."
+
+
+def safe_ip_error(error_text):
+    """Short description of a stored source-IP error, WITHOUT the submitted value."""
+    if not error_text:
+        return None
+    text = str(error_text)
+    for marker, description in (("got NoneType", "no source IP was supplied"),
+                                ("empty IP address", "the source IP was empty"),
+                                ("address range", "an address range, not a single address"),
+                                ("zone suffix", "an IPv6 address with a zone suffix"),
+                                ("unspecified address", "the unspecified address, not a real sender"),
+                                ("multicast", "a multicast address, not a single sender"),
+                                ("broadcast", "the broadcast address, not a single sender"),
+                                ("must be text", "the source IP was not text")):
+        if marker in text:
+            return description
+    return "not a valid IPv4 or IPv6 address (the submitted value is not shown)"
+
+
+FORMULA_PREFIXES = ("=", "+", "-", "@")
+
+
+def _first_significant_character(text):
+    """The first character a spreadsheet would act on: leading whitespace
+    (including non-breaking and other Unicode spaces), control characters
+    such as tab, CR, LF and NUL, and invisible format characters such as a
+    byte-order mark or zero-width space are skipped."""
+    for character in text:
+        if not (character.isspace() or unicodedata.category(character) in ("Cc", "Cf")):
+            return character
+    return ""
+
+
+def neutralize_formula(value):
+    """Make one exported CSV cell safe to open in spreadsheet software.
+
+    TEXT values whose first significant character is = + - or @ (e.g.
+    "=HYPERLINK(...)", " =1+1", "\\t@SUM(A1)") get a leading apostrophe, which
+    spreadsheets treat as "show as text". Leading whitespace/control
+    characters are kept after the apostrophe, so nothing else changes.
+    Non-text values (numbers, booleans, None, NaN) are returned unchanged, so
+    a numeric -1.5 stays a number; a text "-1.5" is neutralised.
+    """
+    if not isinstance(value, str):
+        return value
+    if _first_significant_character(value) in FORMULA_PREFIXES:
+        return "'" + value
+    return value
+
+
+def _is_text_like(values):
+    return not (pd.api.types.is_numeric_dtype(values) or pd.api.types.is_bool_dtype(values)
+                or pd.api.types.is_datetime64_any_dtype(values))
+
+
+def safe_table(frame):
+    """A presentation COPY of a table, safe for spreadsheet export.
+
+    Every table shown with st.dataframe goes through this, because
+    Streamlit's built-in table toolbar can download it as CSV. Text cells,
+    text index labels (e.g. supplied labels in a cross-tab) and text column
+    labels get neutralize_formula(); numeric, boolean and date columns are
+    left exactly as they are (never turned into text). The input frame - and
+    the outcomes, events or session data it was built from - is not modified.
+    Already-neutralised text is not prefixed twice (its first character is ').
+    """
+    safe = frame.copy()
+    for position in range(safe.shape[1]):
+        column = safe.iloc[:, position]
+        if _is_text_like(column):
+            safe.isetitem(position, column.map(neutralize_formula))
+    if _is_text_like(safe.index) and not isinstance(safe.index, pd.MultiIndex):
+        safe.index = safe.index.map(neutralize_formula)
+    if not isinstance(safe.columns, pd.MultiIndex):
+        safe.columns = safe.columns.map(neutralize_formula)
+    return safe
+
+
+def export_csv(frame):
+    """CSV bytes for a download, with formula-like TEXT cells neutralised.
+
+    Uses safe_table(), so the custom download and Streamlit's table toolbar
+    apply exactly the same rule. Numeric, boolean and date columns are written
+    exactly as before; the project's column names are unchanged. CSV quoting
+    of commas, quotes and line breaks is still done by pandas, separately.
+    """
+    return safe_table(frame).to_csv(index=False).encode("utf-8")
+
+
+def database_location(db_path):
+    """Where the event database is, WITHOUT an absolute path (shown in the UI).
+
+    * the default file           -> "the default event database (logs/ips_events.db ...)"
+    * another file in the project -> its project-relative path
+    * anywhere else               -> a neutral description (the path is not shown)
+    Only the text changes; the path used by the store is never altered.
+    """
+    project = Path(__file__).resolve().parents[1]
+    try:
+        resolved = Path(db_path).resolve()
+    except (OSError, TypeError, ValueError):
+        return "a custom event database location"
+    if resolved == Path(DEFAULT_DB_PATH).resolve():
+        return "the default event database (logs/ips_events.db in the project folder)"
+    try:
+        return f"`{resolved.relative_to(project).as_posix()}` in the project folder"
+    except ValueError:
+        return "a custom event database location (set for this session; path not shown)"
 
 
 def outcomes_table(processed):
@@ -449,8 +823,11 @@ def outcomes_table(processed):
     frame["predicted_class_score"] = [d.predicted_class_score for d in decisions]
     frame["imputed_feature_count"] = [d.imputed_feature_count for d in decisions]
     frame["policy_warning_flags"] = [";".join(d.warning_flags) for d in decisions]
-    frame["policy_explanation"] = [d.explanation for d in decisions]
-    frame["policy_error"] = [d.error for d in decisions]
+    # Error-oriented text is shown as safe categories: the raw Day 8 / Day 9 texts can
+    # quote the submitted feature value or the mistyped IP. The outcomes keep the originals.
+    frame["policy_explanation"] = [safe_explanation(d.primary_reason, d.explanation) for d in decisions]
+    frame["policy_error"] = [safe_input_error(d.error) for d in decisions]
+    frame["source_ip_error"] = [safe_ip_error(o.source_ip_error) for o in processed.outcomes]
     frame["policy_version"] = [d.policy_version for d in decisions]
     frame["source_ip_origin"] = [record_ip_origin(processed, o) for o in processed.outcomes]
     if processed.prepared.labels is not None:
@@ -784,8 +1161,9 @@ def unblock_ip(blocklist, ip, now=None):
     """
     try:
         key = canonical_ip(ip)
-    except InvalidIPError as error:
-        return INVALID_IP, f"Not unblocked: {error}"
+    except InvalidIPError:
+        return INVALID_IP, ("Not unblocked: the value entered is not a single valid IPv4 or IPv6 "
+                            "address. Nothing was changed.")
     now = blocklist.now() if now is None else now
     if blocklist.unblock(key, now=now):
         return UNBLOCKED, f"{key} was removed from the simulated session blocklist."

@@ -51,15 +51,16 @@ def _clear_filters():
 def _database_overview(db_path):
     st.subheader("Event database")
     if not services.database_exists(db_path):
-        st.info(f"No event database exists yet (`{db_path}`). It is created when the first processed "
-                "batch is logged. Viewing this page does not create it.")
+        st.info(f"No event database exists yet ({services.database_location(db_path)}). It is created "
+                "when the first processed batch is logged. Viewing this page does not create it.")
         return None
     try:
         stats = services.get_statistics(db_path)
-    except EventStoreError as error:
-        st.error(f"The event database could not be read (it may be corrupt or incompatible): {error}")
+    except EventStoreError:
+        services.logger.exception("Event logs: statistics could not be read")
+        st.error(services.database_error_message("The event database could not be read"))
         return None
-    st.caption(f"Database: `{db_path}` - available")
+    st.caption(f"Database: {services.database_location(db_path)} - available")
     total, distinct, no_ip = st.columns(3)
     total.metric("Logged events (all time)", stats["total_events"])
     distinct.metric("Distinct source IPs", stats["distinct_source_ips"])
@@ -88,8 +89,9 @@ def _global_charts(db_path, stats):
         st.markdown("**Events over time (all events, by logging time)**")
         try:
             frame = services.activity_over_time(db_path)
-        except EventStoreError as error:
-            st.error(f"Activity could not be read: {error}")
+        except EventStoreError:
+            services.logger.exception("Event logs: activity could not be read")
+            st.error(services.database_error_message("Activity could not be read"))
         else:
             frame = frame.rename(columns={f"final_{a}": a for a in services.ACTION_NAMES})
             st.bar_chart(frame, x="bucket_start", y=list(services.ACTION_NAMES),
@@ -144,6 +146,14 @@ def _filters(classes):
     return filters
 
 
+def _invalid_filter_message(filters):
+    """Safe text for a filter the event store rejected (its message can quote the typed value)."""
+    if filters.get("source_ip"):
+        return ("Invalid filter: the source IP must be one valid IPv4 or IPv6 address, for example "
+                "192.0.2.10 or 2001:db8::1.")
+    return "Invalid filter: check the selected filter values and try again."
+
+
 def _results(db_path, filters):
     size_col, order_col = st.columns(2)
     page_size = size_col.selectbox("Events per page", list(services.EVENT_PAGE_SIZES), key="ev_page_size")
@@ -151,11 +161,12 @@ def _results(db_path, filters):
     order = "desc" if order_label == "Newest first" else "asc"
     try:
         total = services.count_events(db_path, **filters)
-    except ValueError as error:
-        st.error(f"Invalid filter: {error}")
+    except ValueError:
+        st.error(_invalid_filter_message(filters))
         return
-    except EventStoreError as error:
-        st.error(f"The search failed: {error}")
+    except EventStoreError:
+        services.logger.exception("Event logs: the search (count) failed")
+        st.error(services.database_error_message("The search failed"))
         return
     pages = max(1, -(-total // page_size))
     if st.session_state.get("ev_page", 1) > pages:             # clamp before the widget exists
@@ -163,8 +174,12 @@ def _results(db_path, filters):
     page = st.number_input(f"Page (of {pages})", min_value=1, max_value=pages, step=1, key="ev_page")
     try:
         result = services.event_page(db_path, filters, page=page, page_size=page_size, order=order)
-    except (ValueError, EventStoreError) as error:
-        st.error(f"The search failed: {error}")
+    except ValueError:
+        st.error(_invalid_filter_message(filters))
+        return
+    except EventStoreError:
+        services.logger.exception("Event logs: the search failed")
+        st.error(services.database_error_message("The search failed"))
         return
 
     st.markdown(f"**{result['total']:,} matching event(s)** - page {result['page']} of {result['pages']}")
@@ -174,8 +189,11 @@ def _results(db_path, filters):
     table = pd.DataFrame(result["rows"])[list(TABLE_COLUMNS)]
     table["source_ip"] = [_ip_label(ip) for ip in table["source_ip"]]
     table["predicted_class"] = table["predicted_class"].fillna("(invalid input)")
-    table["record_id"] = [("-" if r is None else str(r)) for r in table["record_id"]]
-    st.dataframe(table.rename(columns=TABLE_COLUMNS), hide_index=True, width="stretch")
+    # "(none)" rather than "-": a lone "-" would be neutralised to "'-" by safe_table().
+    # pd.isna(): pandas stores a missing record ID in this column as NaN, not None.
+    table["record_id"] = [("(none)" if not isinstance(r, (str, int, tuple)) and pd.isna(r) else str(r))
+                          for r in table["record_id"]]
+    st.dataframe(services.safe_table(table.rename(columns=TABLE_COLUMNS)), hide_index=True, width="stretch")
     st.caption("**Policy action** = the Day 8 decision for the record; **final action** = what the simulated "
                "IPS did (an existing IP block can turn ALLOW into BLOCK). Malicious scores are uncalibrated.")
     _event_details(result["rows"])
@@ -209,9 +227,9 @@ def _event_details(rows):
                         + (f" (priority **{event['policy_priority']}**)" if event["policy_priority"] else "")
                         + f"\n- Policy reason: `{event['policy_primary_reason']}`\n"
                         f"- Warning flags: {flags}\n- Policy version: {event['policy_version']}")
-            st.info(event["policy_explanation"])
+            st.info(services.safe_explanation(event["policy_primary_reason"], event["policy_explanation"]))
             if event["policy_error"]:
-                st.error(f"Input error: {event['policy_error']}")
+                st.error(f"Input error: {services.safe_input_error(event['policy_error'])}")
         with right:
             st.markdown("**Simulated enforcement**")
             lines = [f"- Final action: **{event['final_action']}**",
@@ -220,7 +238,7 @@ def _event_details(rows):
             if event["source_ip"] is not None:
                 lines.append(f"- IP version: IPv{event['source_ip_version']}")
             if event["source_ip_error"]:
-                lines.append(f"- IP error: {event['source_ip_error']}")
+                lines.append(f"- IP error: {services.safe_ip_error(event['source_ip_error'])}")
             lines.append(f"- Policy wanted a block: {'yes' if event['policy_wanted_block'] else 'no'}")
             if event["block_trigger_count"] is not None:
                 lines += [f"- Block triggers (at logging): {event['block_trigger_count']}",
@@ -237,8 +255,12 @@ def _filtered_charts(db_path, filters):
     st.markdown("**Statistics for the current search** (not the whole database)")
     try:
         breakdown = services.filtered_breakdown(db_path, filters, services.metadata_summary()["classes"])
-    except (ValueError, EventStoreError) as error:
-        st.error(f"Statistics could not be calculated: {error}")
+    except ValueError:
+        st.error(_invalid_filter_message(filters))
+        return
+    except EventStoreError:
+        services.logger.exception("Event logs: filtered statistics failed")
+        st.error(services.database_error_message("Statistics could not be calculated"))
         return
     actions_col, enforcement_col = st.columns(2)
     with actions_col:
@@ -266,7 +288,7 @@ def _logging_status():
     if status.empty:
         st.caption("No batches have been processed in this session.")
     else:
-        st.dataframe(status, hide_index=True, width="stretch")
+        st.dataframe(services.safe_table(status), hide_index=True, width="stretch")
 
 
 def _education():

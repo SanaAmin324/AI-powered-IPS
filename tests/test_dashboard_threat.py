@@ -238,5 +238,33 @@ class TestThreatPage(ThreatPageTestCase):
         self.assertEqual(before, "e582c3f0476bfeaa0dca8cf78430265503bfdffbe11facb1ff8a63899c03a143")
 
 
+class TestSafeRecordDetails(ThreatPageTestCase):
+    """Stage 13.3: an INVALID_INPUT record's details never repeat the submitted values."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from datetime import datetime, timezone
+        engine = cls.ips.engine
+        prepared = sv.validate_csv(csv_bytes(FEATURES.iloc[:3]), engine.feature_columns)
+        bad = prepared.features.astype(object)
+        bad.loc[0, "Flow Duration"] = "SECRET-VALUE"              # library input (uploads reject this)
+        outcomes = SimulatedIPS(engine).process(bad, ["SECRET-IP", "192.0.2.7", "192.0.2.8"])
+        cls.invalid = sv.ProcessedBatch(run_id="invalid-run", processed_at=datetime.now(timezone.utc),
+                                        prepared=prepared, outcomes=tuple(outcomes))
+
+    def test_invalid_input_record_is_explained_safely(self):
+        decision = self.invalid.outcomes[0].policy_decision
+        self.assertIn("SECRET-VALUE", decision.explanation)                     # the raw data has it
+        app = self.run_page(batches=[self.invalid])
+        app.selectbox(key="threat_record").set_value(0).run()
+        self.assertIn(sv.INVALID_INPUT_EXPLANATION, self.text(app, "info"))
+        self.assertIn("Input error: Column 'Flow Duration' contains non-numeric values (the values are not shown)",
+                      self.text(app, "error"))
+        self.assertIn("IP error: not a valid IPv4 or IPv6 address", self.text(app, "caption"))
+        shown = " ".join(self.text(app, kind) for kind in ("error", "info", "markdown", "caption", "warning"))
+        self.assertNotIn("SECRET", shown)
+
+
 if __name__ == "__main__":
     unittest.main()

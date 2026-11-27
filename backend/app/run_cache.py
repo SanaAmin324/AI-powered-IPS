@@ -5,10 +5,20 @@ written to the event database, once, by POST /events/log.
 
 * Stores the original Day 9 IPSOutcome objects (what the event store needs),
   not response dictionaries.
-* Holds at most ``capacity`` runs (default 200). Eviction is deterministic:
-  when a new run is added to a full cache, the OLDEST run (by creation order)
-  is removed - whether or not it was logged. Reading or logging a run does not
-  change its place in the order.
+* Two limits bound memory (Stage 13.4): at most ``capacity`` runs (default
+  200) AND at most ``max_outcomes`` outcomes in total over all cached runs
+  (default 10,000; one 1,000-outcome run holds roughly 1.4 MB, so the cache
+  stays around 15 MB instead of ~280 MB for 200 full runs).
+* Eviction is deterministic FIFO: before a new run is stored, the OLDEST runs
+  (by creation order) are removed - whether or not they were logged - until
+  the new run fits both limits. Reading or logging a run does not change its
+  place in the order. An evicted run can no longer be logged: POST
+  /events/log answers 404 run_not_found. In particular, a run that was
+  evicted BEFORE it was logged is lost for logging (its simulated
+  enforcement already happened and is not undone).
+* A single run larger than ``max_outcomes`` is refused (OversizedRunError)
+  and nothing is evicted for it. The API cannot produce one: its settings
+  require max_batch_size <= the outcome limit (checked at startup).
 * A run is marked logged only after the event store has committed it; the
   real event batch ID is kept so a duplicate attempt can report it.
 * Process-local and lost on restart (run with one Uvicorn worker).
@@ -34,25 +44,49 @@ class CachedRun:
         return self.batch_id is not None
 
 
+DEFAULT_MAX_OUTCOMES = 10_000
+
+
+class OversizedRunError(ValueError):
+    """A single run has more outcomes than the cache may hold in total."""
+
+
+def _positive_int(name, value):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
 class RunCache:
-    def __init__(self, capacity):
-        if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 1:
-            raise ValueError("capacity must be a positive integer")
-        self.capacity = capacity
+    def __init__(self, capacity, max_outcomes=DEFAULT_MAX_OUTCOMES):
+        self.capacity = _positive_int("capacity", capacity)
+        self.max_outcomes = _positive_int("max_outcomes", max_outcomes)
         self._runs = OrderedDict()
+        self._outcome_count = 0                     # total outcomes over all cached runs
 
     def add(self, kind, outcomes, created_at):
-        """Store a new run (evicting the oldest if full) and return it."""
+        """Store a new run, evicting the oldest runs (FIFO) until it fits both limits."""
         if kind not in ("single", "batch"):
             raise ValueError("kind must be 'single' or 'batch'")
         outcomes = tuple(outcomes)
         if not outcomes:
             raise ValueError("a run must contain at least one outcome")
+        if len(outcomes) > self.max_outcomes:       # checked BEFORE anything is evicted
+            raise OversizedRunError(f"a run of {len(outcomes)} outcomes exceeds the cache limit of "
+                                    f"{self.max_outcomes} outcomes; it was not stored")
         run = CachedRun(run_id=uuid.uuid4().hex, kind=kind, created_at=created_at, outcomes=outcomes)
-        while len(self._runs) >= self.capacity:
-            self._runs.popitem(last=False)          # oldest first
+        while self._runs and (len(self._runs) >= self.capacity
+                              or self._outcome_count + len(outcomes) > self.max_outcomes):
+            _, oldest = self._runs.popitem(last=False)          # oldest first
+            self._outcome_count -= len(oldest.outcomes)
         self._runs[run.run_id] = run
+        self._outcome_count += len(outcomes)
         return run
+
+    @property
+    def outcome_count(self):
+        """Total number of outcomes held by all cached runs."""
+        return self._outcome_count
 
     def get(self, run_id):
         return self._runs.get(run_id)

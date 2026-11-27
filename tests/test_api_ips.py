@@ -23,7 +23,7 @@ from fastapi.testclient import TestClient
 from backend.app import main as api_main
 from backend.app.config import ApiSettings
 from backend.app.main import create_app
-from backend.app.run_cache import RunCache
+from backend.app.run_cache import OversizedRunError, RunCache
 from src.database.event_store import DEFAULT_DB_PATH, EventStoreError, SQLiteEventStore
 from src.ml.prediction_engine import DEFAULT_MODEL_PATH, PredictionEngine, sha256_of_file
 from src.security.ip_blocklist import BlocklistConfig, SimulatedBlocklist
@@ -103,6 +103,8 @@ def _event_rows(db_path):
 class ApiCase(unittest.TestCase):
     """A fresh app (and temporary database folder) for every test."""
     run_cache_size = 200
+    run_cache_max_outcomes = 10_000
+    max_batch_size = 1_000
     blocklist_config = None
     use_clock = False
 
@@ -111,7 +113,9 @@ class ApiCase(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.db_path = self.tmp / "events.db"
         self.clock = FakeClock() if self.use_clock else None
-        self.settings = ApiSettings(db_path=self.db_path, run_cache_size=self.run_cache_size)
+        self.settings = ApiSettings(db_path=self.db_path, run_cache_size=self.run_cache_size,
+                                    run_cache_max_outcomes=self.run_cache_max_outcomes,
+                                    max_batch_size=self.max_batch_size)
         self.client = TestClient(create_app(self.settings, blocklist_config=self.blocklist_config,
                                             clock=self.clock), raise_server_exceptions=False)
         self.client.__enter__()
@@ -755,6 +759,161 @@ class TestRunCacheUnit(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             cache.mark_logged(run.run_id, "b2")
         self.assertEqual(run.batch_id, "b1")
+
+
+# ----------------------------------------------------------------------
+# Stage 13.4 - total-outcome limit of the run cache
+# ----------------------------------------------------------------------
+NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+class TestRunCacheOutcomeLimit(unittest.TestCase):
+
+    def fill(self, cache, sizes):
+        return [cache.add("batch", [f"o{i}"] * size, NOW).run_id for i, size in enumerate(sizes)]
+
+    def assertConsistent(self, cache):
+        self.assertEqual(cache.outcome_count, sum(len(cache.get(r).outcomes) for r in cache.run_ids()))
+        self.assertLessEqual(cache.outcome_count, cache.max_outcomes)
+        self.assertLessEqual(len(cache), cache.capacity)
+
+    def test_defaults(self):
+        cache = RunCache(200)
+        self.assertEqual((cache.capacity, cache.max_outcomes, cache.outcome_count), (200, 10_000, 0))
+
+    def test_200_run_limit(self):
+        cache = RunCache(200, 10_000)
+        ids = self.fill(cache, [1] * 201)
+        self.assertEqual(cache.run_ids(), ids[1:])                  # only the oldest was evicted
+        self.assertEqual(len(cache), 200)
+        self.assertIsNone(cache.get(ids[0]))
+        self.assertConsistent(cache)
+
+    def test_10000_outcome_limit_and_exact_boundary(self):
+        cache = RunCache(200, 10_000)
+        ids = self.fill(cache, [1_000] * 10)                        # exactly 10,000: nothing evicted
+        self.assertEqual((len(cache), cache.outcome_count), (10, 10_000))
+        new = cache.add("single", ["x"], NOW).run_id                 # 10,001 -> oldest run goes
+        self.assertEqual(cache.run_ids(), ids[1:] + [new])
+        self.assertEqual(cache.outcome_count, 9_001)
+        self.assertConsistent(cache)
+
+    def test_either_limit_triggers_fifo_eviction(self):
+        by_runs = RunCache(3, 1_000)
+        ids = self.fill(by_runs, [1, 1, 1, 1])                       # run limit first
+        self.assertEqual(by_runs.run_ids(), ids[1:])
+        by_outcomes = RunCache(200, 10)
+        ids = self.fill(by_outcomes, [4, 4, 4])                      # outcome limit first
+        self.assertEqual(by_outcomes.run_ids(), ids[1:])
+        self.assertEqual(by_outcomes.outcome_count, 8)
+
+    def test_several_oldest_runs_are_evicted_when_needed(self):
+        cache = RunCache(200, 1_000)
+        ids = self.fill(cache, [400, 300, 300])
+        new = cache.add("batch", ["n"] * 500, NOW).run_id            # needs 400 AND 300 removed
+        self.assertEqual(cache.run_ids(), [ids[2], new])
+        self.assertEqual(cache.outcome_count, 800)
+        everything = cache.add("batch", ["m"] * 1_000, NOW).run_id   # exactly the cap: all others go
+        self.assertEqual(cache.run_ids(), [everything])
+        self.assertConsistent(cache)
+
+    def test_oversized_run_is_refused_without_evicting_anything(self):
+        cache = RunCache(200, 1_000)
+        ids = self.fill(cache, [10, 20])
+        with self.assertRaises(OversizedRunError):
+            cache.add("batch", ["o"] * 1_001, NOW)
+        self.assertEqual(cache.run_ids(), ids)                       # nothing evicted, nothing stored
+        self.assertEqual(cache.outcome_count, 30)
+        self.assertTrue(issubclass(OversizedRunError, ValueError))
+
+    def test_lookup_and_marking_after_eviction(self):
+        cache = RunCache(200, 2)
+        first = cache.add("single", ["a"], NOW)
+        cache.mark_logged(first.run_id, "batch-1")
+        second = cache.add("single", ["b"], NOW)
+        third = cache.add("single", ["c"], NOW)                      # evicts the (logged) first run
+        self.assertIsNone(cache.get(first.run_id))
+        self.assertNotIn(first.run_id, cache)
+        with self.assertRaises(KeyError):
+            cache.mark_logged(first.run_id, "again")
+        self.assertIs(cache.get(second.run_id), second)
+        self.assertIs(cache.get(third.run_id), third)
+        self.assertFalse(second.logged)
+
+    def test_invalid_limits_are_rejected(self):
+        for value in (0, -1, True, 1.5, "10", None):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    RunCache(200, value)
+
+
+class TestOutcomeLimitSettings(unittest.TestCase):
+
+    def test_default_and_environment(self):
+        from backend.app.config import DEFAULT_RUN_CACHE_MAX_OUTCOMES, ENV_VARIABLES
+        self.assertEqual(ApiSettings().run_cache_max_outcomes, DEFAULT_RUN_CACHE_MAX_OUTCOMES)
+        self.assertEqual(DEFAULT_RUN_CACHE_MAX_OUTCOMES, 10_000)
+        self.assertEqual(ApiSettings().max_batch_size, 1_000)        # request limit unchanged
+        variable = ENV_VARIABLES["run_cache_max_outcomes"]
+        self.assertEqual(variable, "AIIPS_RUN_CACHE_MAX_OUTCOMES")
+        self.assertEqual(ApiSettings.from_env({variable: " 5000 "}).run_cache_max_outcomes, 5_000)
+        for raw in ("-1", "0", "abc", "2.5"):
+            with self.subTest(raw=raw):
+                with self.assertRaises(ValueError):
+                    ApiSettings.from_env({variable: raw})
+
+    def test_limit_must_hold_a_full_batch(self):
+        self.assertEqual(ApiSettings(run_cache_max_outcomes=1_000).run_cache_max_outcomes, 1_000)   # boundary
+        with self.assertRaisesRegex(ValueError, "at least max_batch_size"):
+            ApiSettings(run_cache_max_outcomes=999)
+        with self.assertRaises(ValueError):
+            ApiSettings(max_batch_size=10_000, run_cache_max_outcomes=9_999)
+        for value in (True, 1.0, "10000"):
+            with self.assertRaises(ValueError):
+                ApiSettings(run_cache_max_outcomes=value)
+
+    def test_app_uses_the_configured_limits(self):
+        with TestClient(create_app(ApiSettings(run_cache_size=7, run_cache_max_outcomes=1_234))) as client:
+            cache = client.app.state.run_cache
+            self.assertEqual((cache.capacity, cache.max_outcomes), (7, 1_234))
+        with TestClient(create_app(ApiSettings())) as client:
+            cache = client.app.state.run_cache
+            self.assertEqual((cache.capacity, cache.max_outcomes), (200, 10_000))
+
+
+class TestRunCacheOutcomeEvictionThroughTheApi(ApiCase):
+    run_cache_max_outcomes = 6
+    max_batch_size = 3
+
+    def batch(self, ip, first_id):
+        return self.process_batch([{"features": BENIGN, "source_ip": ip, "record_id": first_id + i}
+                                   for i in range(3)]).json()["run_id"]
+
+    def test_outcome_limit_evicts_oldest_runs_and_evicted_runs_cannot_be_logged(self):
+        a = self.batch("192.0.2.30", 0)
+        b = self.batch("192.0.2.31", 10)
+        self.assertEqual((self.state.run_cache.run_ids(), self.state.run_cache.outcome_count), ([a, b], 6))
+        c = self.batch("192.0.2.32", 20)                              # 9 > 6: the oldest run goes
+        self.assertEqual(self.state.run_cache.run_ids(), [b, c])
+        self.assert_error(self.log(a), 404, "run_not_found")          # evicted before logging: lost
+        self.assertEqual(_event_rows(self.db_path), [])
+        first = self.log(b)
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.json()["events_written"], 3)
+        duplicate = self.log(b)                                       # duplicate protection kept
+        self.assert_error(duplicate, 409, "already_logged")
+        self.assertEqual(duplicate.json()["error"]["details"]["batch_id"], first.json()["batch_id"])
+        single = self.process(BENIGN, "192.0.2.33", "s").json()["run_id"]   # 7 > 6: b goes
+        self.assertEqual(self.state.run_cache.run_ids(), [c, single])
+        self.assert_error(self.log(b), 404, "run_not_found")          # evicted after logging
+        self.assertEqual(self.log(c).status_code, 200)
+        rows = _event_rows(self.db_path)
+        self.assertEqual(sorted(r["record_id"] for r in rows), [10, 11, 12, 20, 21, 22])
+
+    def test_existing_batch_limit_is_unchanged(self):
+        response = self.process_batch([{"features": BENIGN, "source_ip": "192.0.2.34"}] * 4)
+        self.assert_error(response, 422, "batch_too_large")
+        self.assertEqual(len(self.state.run_cache), 0)
 
 
 # ----------------------------------------------------------------------

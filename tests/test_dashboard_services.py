@@ -5,7 +5,9 @@ uses a temporary folder, so nothing is written to logs/.
 """
 
 import ast
+import dataclasses
 import hashlib
+import json
 import io
 import tempfile
 import unittest
@@ -409,9 +411,14 @@ class TestTrafficHelpers(ServicesTestCase):
         self.assertEqual(no_ip["block_not_enforced_invalid_ip"], no_ip["policy_actions"]["BLOCK"])
 
     def test_distributions(self):
-        bad = self.features.astype(object)
+        # Uploads with invalid values are now rejected (Stage 13.2), but the helpers must still
+        # count INVALID_INPUT outcomes correctly, so build them with the simulator directly.
+        prepared = self.validate(self.features, synthetic_ip_mode="unique")
+        bad = prepared.features.astype(object)
         bad.loc[0, "Flow Duration"] = "oops"
-        processed = self.processed(bad, synthetic_ip_mode="unique")
+        outcomes = self.ips.process(bad, list(prepared.source_ips))
+        processed = sv.ProcessedBatch(run_id="r", processed_at=START, prepared=prepared,
+                                      outcomes=tuple(outcomes))
         counts = sv.predicted_class_counts(processed)
         self.assertEqual(sum(counts.values()), 50)
         self.assertEqual(counts[sv.INVALID_CLASS_LABEL], 1)
@@ -581,14 +588,13 @@ class TestProcessing(ServicesTestCase):
         self.assertTrue(all(o.final_action.value == "REVIEW" for o in no_ips.outcomes))
 
     def test_non_numeric_values_are_rejected_by_the_engine(self):
+        # Stage 13.2: the whole upload is rejected before processing (previously the row
+        # became a REVIEW / INVALID_INPUT outcome via Day 8's slow per-record fallback).
         frame = self.features.astype(object)
         frame.loc[3, "Flow Duration"] = "fast"
-        processed = sv.process_batch(self.ips, self.validate(frame, simulate_documentation_ips=True))
-        bad = processed.outcomes[3].policy_decision
-        self.assertEqual(bad.primary_reason, "INVALID_INPUT")
-        self.assertIn("non-numeric", bad.error)
-        self.assertIsNone(bad.predicted_class)
-        self.assertNotEqual(processed.outcomes[0].policy_decision.primary_reason, "INVALID_INPUT")
+        with self.assertRaisesRegex(CSVValidationError, "line 5: 'Flow Duration'.*Nothing was processed"):
+            self.validate(frame, simulate_documentation_ips=True)
+        self.assertEqual(len(self.ips.blocklist), 0)
 
     def test_each_session_has_its_own_blocklist(self):
         other = sv.create_session_ips(self.engine)
@@ -696,6 +702,566 @@ class TestSafety(ServicesTestCase):
 
     def test_no_database_file_left_in_logs(self):
         self.assertFalse(any((ROOT / "logs").glob("*.db*")))
+
+
+# --------------------------------------------------------------------------
+# Stage 13.2 - structural CSV checks, value screening, consistent semantics
+# --------------------------------------------------------------------------
+
+def csv_lines(frame):
+    return to_csv_bytes(frame).decode("utf-8").splitlines()
+
+
+def join_lines(lines):
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+class TestStructuralChecks(ServicesTestCase):
+    """Rows whose field count differs from the header, and repeated header rows."""
+
+    def setUp(self):
+        self.ips = sv.create_session_ips(self.engine, clock=FakeClock())
+
+    def test_truncated_row_is_rejected_with_its_line_number(self):
+        lines = csv_lines(self.features)
+        lines[1] = ",".join(lines[1].split(",")[:-2])          # data row 1 (BENIGN) loses 2 fields
+        with self.assertRaisesRegex(CSVValidationError,
+                                    r"1 row\(s\) do not have the 77 fields.*line 2 has 75 field\(s\)"
+                                    r".*Nothing was processed"):
+            self.validate(join_lines(lines), synthetic_ip_mode="unique", engine=self.engine)
+        self.assertEqual(len(self.ips.blocklist), 0)
+
+    def test_truncated_benign_row_can_no_longer_become_allow(self):
+        """The audit's confirmed case: previously this row was padded and ALLOWED."""
+        lines = csv_lines(self.features)
+        lines[1] = ",".join(lines[1].split(",")[:-2])
+        with self.assertRaises(CSVValidationError):
+            sv.process_batch(self.ips, self.validate(join_lines(lines), synthetic_ip_mode="unique"))
+
+    def test_over_long_row_and_several_bad_rows_are_listed(self):
+        lines = csv_lines(self.features)
+        lines[3] += ",99"                                       # one extra field
+        for i in range(10, 25):
+            lines[i] = ",".join(lines[i].split(",")[:5])        # 15 heavily truncated rows
+        with self.assertRaisesRegex(CSVValidationError,
+                                    r"16 row\(s\).*line 4 has 78 field\(s\); line 11 has 5 field\(s\)"
+                                    r".*\(16 in total\)"):
+            self.validate(join_lines(lines))
+
+    def test_empty_value_in_a_correctly_shaped_row_is_a_missing_value(self):
+        lines = csv_lines(self.features)
+        fields = lines[1].split(",")
+        fields[1] = ""                                          # Flow Duration left empty, row complete
+        lines[1] = ",".join(fields)
+        batch = self.validate(join_lines(lines), synthetic_ip_mode="unique", engine=self.engine)
+        self.assertTrue(pd.isna(batch.features.loc[0, "Flow Duration"]))
+        outcome = sv.process_batch(self.ips, batch).outcomes[0]
+        self.assertEqual(outcome.policy_decision.imputed_feature_count, 1)
+
+    def test_repeated_header_rows_are_rejected(self):
+        lines = csv_lines(self.features)
+        header = lines[0]
+        lines.insert(11, header)                                # as if two files were joined
+        lines.insert(31, " , ".join(header.split(",")))         # same names with spaces
+        with self.assertRaisesRegex(CSVValidationError,
+                                    r"2 row\(s\) repeat the header row.*not traffic records: line 12; line 32"):
+            self.validate(join_lines(lines))
+
+    def test_repeated_raw_cic_header_with_its_duplicate_column_is_rejected(self):
+        lines = with_raw_duplicate(self.features).decode("utf-8").splitlines()
+        lines.insert(5, lines[0])
+        with self.assertRaisesRegex(CSVValidationError, r"repeat the header row.*line 6"):
+            self.validate(join_lines(lines))
+
+    def test_blank_lines_are_not_records(self):
+        lines = csv_lines(self.features)
+        lines.insert(5, "")
+        batch = self.validate(join_lines(lines + ["", ""]))
+        self.assertEqual(batch.record_count, 50)
+        self.assertEqual(batch.csv_lines[3], 5)                 # the blank line is line 6
+        self.assertEqual(batch.csv_lines[4], 7)
+
+    def test_quoted_fields_and_crlf_keep_correct_line_numbers(self):
+        frame = self.features.assign(record_id=[f'id "{i}", x' for i in range(50)])
+        batch = self.validate(to_csv_bytes(frame, line_end="\r\n"))
+        self.assertEqual(batch.record_ids[0], 'id "0", x')
+        self.assertEqual(batch.csv_lines, tuple(range(2, 52)))
+
+    def test_unparseable_csv_is_rejected(self):
+        data = to_csv_bytes(self.features).replace(b"\n", b"\n" + b"9" * 200_000, 1)   # > csv field limit
+        with self.assertRaisesRegex(CSVValidationError, "could not be parsed near line 2"):
+            self.validate(data)
+
+    def test_original_upload_is_not_changed(self):
+        data = bytearray(with_raw_duplicate(self.features))
+        before = bytes(data)
+        sv.validate_csv(data, self.columns, engine=self.engine)
+        self.assertEqual(bytes(data), before)
+
+
+class TestValueScreening(ServicesTestCase):
+    """Invalid feature values reject the whole upload, quickly, with line numbers."""
+
+    def setUp(self):
+        self.ips = sv.create_session_ips(self.engine, clock=FakeClock())
+
+    def with_value(self, row, column, value):
+        frame = self.features.astype(object)
+        frame.loc[row, column] = value
+        return frame
+
+    def test_text_markers_and_malformed_text_are_rejected(self):
+        for value in ("NA", "null", "None", "N/A", "n/a", "#N/A", "-", "  ", "1,5", "fast", "0x10", "True"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(CSVValidationError,
+                                            r"1 record\(s\).*not numbers: line 4: 'Total Fwd Packets'"):
+                    self.validate(self.with_value(2, "Total Fwd Packets", value))
+
+    def test_supported_missing_and_numeric_forms_are_accepted(self):
+        for value, missing in (("NaN", True), ("nan", True), ("Infinity", True), ("-inf", True),
+                               (" 80 ", False), ("1.5e3", False), ("-3", False)):
+            with self.subTest(value=value):
+                batch = self.validate(self.with_value(2, "Total Fwd Packets", value), engine=self.engine)
+                self.assertEqual(bool(pd.isna(batch.features.loc[2, "Total Fwd Packets"])
+                                      or batch.features.loc[2, "Total Fwd Packets"] in (float("inf"),
+                                                                                        float("-inf"))),
+                                 missing)
+
+    def test_dashboard_uses_the_engines_value_rule(self):
+        """Each cell is accepted exactly when the engine accepts it as one JSON-style value."""
+        from src.ml.prediction_engine import SchemaError
+        record = self.features.iloc[0].to_dict()
+        for value in ("NaN", "Infinity", " 80 ", "1e3", "NA", "null", "None", "  ", "x"):
+            with self.subTest(value=value):
+                try:
+                    self.engine.prepare_features({**record, "Flow Duration": value})
+                    engine_accepts = True
+                except SchemaError:
+                    engine_accepts = False
+                try:
+                    self.validate(self.with_value(0, "Flow Duration", value))
+                    dashboard_accepts = True
+                except CSVValidationError:
+                    dashboard_accepts = False
+                self.assertEqual(dashboard_accepts, engine_accepts)
+
+    def test_columns_are_named_and_values_are_not_echoed(self):
+        frame = self.with_value(0, "Flow Duration", "SECRET-1")
+        for column in ("Total Fwd Packets", "Idle Max", "Idle Min", "Fwd Header Length"):
+            frame.loc[0, column] = "SECRET-2"
+        frame.loc[9, "Idle Min"] = "SECRET-3"
+        with self.assertRaises(CSVValidationError) as caught:
+            self.validate(frame)
+        message = str(caught.exception)
+        self.assertIn("2 record(s)", message)
+        self.assertIn("line 2: 'Flow Duration', 'Total Fwd Packets', 'Fwd Header Length' and 2 more", message)
+        self.assertIn("line 11: 'Idle Min'", message)
+        self.assertNotIn("SECRET", message)
+
+    def test_invalid_text_in_the_duplicate_copy_is_rejected(self):
+        copy = self.features["Fwd Header Length"].astype(object).copy()
+        copy.iloc[3] = "bad"
+        with self.assertRaisesRegex(CSVValidationError, r"line 5: 'Fwd Header Length \(second copy\)'"):
+            self.validate(with_raw_duplicate(self.features, copy_values=copy))
+
+    def test_duplicate_copies_are_compared_as_numbers(self):
+        copy = self.features["Fwd Header Length"].map(lambda v: f"{float(v):.1f}")   # "80" vs "80.0"
+        batch = self.validate(with_raw_duplicate(self.features, copy_values=copy))
+        self.assertEqual(batch.features.shape, (50, 77))
+
+    def test_record_without_any_usable_value_is_rejected_with_its_line(self):
+        frame = self.features.astype(object)
+        frame.loc[6, :] = ""                                     # correctly shaped, every cell empty
+        with self.assertRaisesRegex(CSVValidationError, r"1 record\(s\) have no usable feature value.*line 8"):
+            self.validate(frame, engine=self.engine)
+        batch = self.validate(frame)                             # without the engine: caught at processing
+        with self.assertRaisesRegex(CSVValidationError, "line 8.*Nothing was processed"):
+            sv.process_batch(self.ips, batch)
+        self.assertEqual(len(self.ips.blocklist), 0)
+
+    def test_rejected_batch_never_reaches_the_simulator(self):
+        """Even a PreparedBatch built around validate_csv() is checked by the engine first."""
+        prepared = self.validate(self.features, synthetic_ip_mode="single")
+        bad = prepared.features.astype(object)
+        bad.loc[0, "Flow Duration"] = "oops"
+        forged = dataclasses.replace(prepared, features=bad)
+        with mock.patch.object(self.ips, "process", wraps=self.ips.process) as process:
+            with self.assertRaisesRegex(CSVValidationError, "Nothing was processed"):
+                sv.process_batch(self.ips, forged)
+        process.assert_not_called()
+        self.assertEqual(len(self.ips.blocklist), 0)
+
+    def test_screening_is_fast_at_the_5000_record_limit(self):
+        import time
+        big = pd.concat([self.features] * 100, ignore_index=True).astype(object)
+        one_bad = big.copy()
+        one_bad.loc[4321, "Flow Duration"] = "oops"
+        many_bad = big.copy()
+        many_bad.loc[::10, "Idle Min"] = "NA"                    # 500 invalid records
+        for frame, count in ((one_bad, "1"), (many_bad, "500")):
+            start = time.perf_counter()
+            with self.assertRaisesRegex(CSVValidationError, rf"^{count} record\(s\)"):
+                self.validate(frame, engine=self.engine)
+            self.assertLess(time.perf_counter() - start, 20)   # was ~19 minutes via Day 8's fallback
+
+    def test_valid_batches_keep_their_previous_results(self):
+        """New text-based reading == the previous pandas reading, for features and outcomes."""
+        for data in (to_csv_bytes(self.features), with_raw_duplicate(self.features)):
+            with self.subTest(raw_duplicate=data.count(b"Fwd Header Length") == 2):
+                batch = self.validate(data, synthetic_ip_mode="unique", engine=self.engine)
+                previous = pd.read_csv(io.BytesIO(to_csv_bytes(self.features)))
+                pd.testing.assert_frame_equal(batch.features, previous)
+                new = sv.create_session_ips(self.engine, clock=FakeClock())
+                old = sv.create_session_ips(self.engine, clock=FakeClock())
+                new_outcomes = sv.process_batch(new, batch).outcomes
+                old_outcomes = old.process(previous, list(batch.source_ips))
+                self.assertEqual([o.to_dict() for o in new_outcomes], [o.to_dict() for o in old_outcomes])
+                self.assertEqual([o.policy_decision.explanation for o in new_outcomes],
+                                 [o.policy_decision.explanation for o in old_outcomes])
+
+
+# --------------------------------------------------------------------------
+# Stage 13.3 - CSV export formula neutralisation and safe messages
+# --------------------------------------------------------------------------
+
+class TestFormulaNeutralisation(unittest.TestCase):
+
+    def test_all_four_prefixes(self):
+        for value in ("=1+1", "+1", "-2+3", "@SUM(A1:A2)", '=HYPERLINK("http://x","y")'):
+            with self.subTest(value=value):
+                self.assertEqual(sv.neutralize_formula(value), "'" + value)
+
+    def test_leading_whitespace_and_control_characters_are_looked_through(self):
+        for value in (" =1", "   +1", "\t=1", "\r=1", "\n@x", "\r\n-1", "\x00=1", "\x1f@x",
+                      " =1", " =1", "﻿=1", "​+1", " \t  -cmd"):
+            with self.subTest(value=repr(value)):
+                self.assertEqual(sv.neutralize_formula(value), "'" + value)    # original kept after '
+
+    def test_ordinary_text_is_unchanged(self):
+        for value in ("BENIGN", "DoS Hulk", "flow-1", "a=b", "x+1", "192.0.2.10", "2001:db8::1",
+                      " leading space", "\tTab text", "", "   ", "'already quoted", "e-mail@example"):
+            with self.subTest(value=repr(value)):
+                self.assertEqual(sv.neutralize_formula(value), value)
+
+    def test_non_text_values_are_unchanged(self):
+        for value in (-1.5, 0, 7, True, None, float("nan"), float("-inf"), ("flow", -1)):
+            with self.subTest(value=value):
+                result = sv.neutralize_formula(value)
+                self.assertTrue(result is value or (result != result and value != value))
+
+    def test_numeric_looking_text_is_neutralised_but_numbers_are_not(self):
+        self.assertEqual(sv.neutralize_formula("-1.5"), "'-1.5")      # text: could become a formula
+        self.assertEqual(sv.neutralize_formula(-1.5), -1.5)           # a real number stays a number
+
+
+class TestCsvExport(ServicesTestCase):
+
+    def sample(self):
+        return pd.DataFrame({
+            "record_id": ["=cmd|' /C calc'!A0", "plain, with comma", ' "quoted"', "multi\nline", None],
+            "source_ip_error": ["@evil", "+x", "\t=1", "-", "ok"],
+            "malicious_score": [-0.5, 0.25, 1.0, float("nan"), 0.0],
+            "block_trigger_count": pd.array([1, None, 3, 4, 5], dtype="Int64"),
+            "policy_wanted_block": [True, False, True, False, True],
+            "processed_at": pd.to_datetime(["2026-01-01T12:00:00Z"] * 5),
+        })
+
+    def test_export_neutralises_text_and_keeps_numbers(self):
+        frame = self.sample()
+        exported = pd.read_csv(io.BytesIO(sv.export_csv(frame)), keep_default_na=False)
+        self.assertEqual(list(exported.columns), list(frame.columns))               # names unchanged
+        self.assertEqual(exported["record_id"].tolist(),
+                         ["'=cmd|' /C calc'!A0", "plain, with comma", ' "quoted"', "multi\nline", ""])
+        self.assertEqual(exported["source_ip_error"].tolist(), ["'@evil", "'+x", "'\t=1", "'-", "ok"])
+        raw = sv.export_csv(frame).decode("utf-8")
+        scores = pd.read_csv(io.BytesIO(sv.export_csv(frame)))["malicious_score"]
+        self.assertEqual(scores.dtype.kind, "f")                                      # still numbers
+        self.assertEqual(scores.iloc[0], -0.5)
+        self.assertNotIn("'-0.5", raw)
+
+    def test_export_never_changes_the_source_frame(self):
+        frame = self.sample()
+        before = frame.copy(deep=True)
+        sv.export_csv(frame)
+        pd.testing.assert_frame_equal(frame, before)
+
+    def test_export_of_a_processed_batch_leaves_the_batch_unchanged(self):
+        frame = self.features.assign(record_id=["=HYPERLINK(\"http://x\",\"y\")", "-5", "@a"]
+                                     + [f"flow-{i}" for i in range(3, 50)],
+                                     Label=["+BENIGN"] + ["BENIGN"] * 49)
+        processed = sv.process_batch(sv.create_session_ips(self.engine, clock=FakeClock()),
+                                     self.validate(frame, synthetic_ip_mode="unique"))
+        table = sv.outcomes_table(processed)
+        table_before = table.copy(deep=True)
+        exported = pd.read_csv(io.BytesIO(sv.export_csv(table)), keep_default_na=False, dtype=str)
+        self.assertEqual(exported["record_id"].tolist()[:4],
+                         ["'=HYPERLINK(\"http://x\",\"y\")", "'-5", "'@a", "flow-3"])
+        self.assertEqual(exported["true_label"].iloc[0], "'+BENIGN")
+        pd.testing.assert_frame_equal(table, table_before)                            # display table intact
+        self.assertEqual(processed.outcomes[0].record_id, "=HYPERLINK(\"http://x\",\"y\")")   # session data
+        self.assertEqual(processed.prepared.labels[0], "+BENIGN")
+        self.assertEqual(len(exported), 50)
+
+    def test_traffic_page_download_uses_the_safe_export(self):
+        source = (ROOT / "dashboard" / "pages" / "traffic_analysis.py").read_text(encoding="utf-8")
+        self.assertIn("data=services.export_csv(table)", source)
+        self.assertNotIn(".to_csv(", source)
+        for page in (ROOT / "dashboard").rglob("*.py"):                               # the only CSV export
+            text = page.read_text(encoding="utf-8")
+            if page.name != "services.py":
+                self.assertNotIn(".to_csv(", text, page.name)
+
+
+class TestSafeMessages(ServicesTestCase):
+
+    def test_invalid_input_explanation_and_error_hide_submitted_values(self):
+        from src.security.threat_assessment import invalid_input_decision
+        decision = invalid_input_decision(ValueError("Column 'Flow Duration' contains non-numeric values, "
+                                                     "e.g. ['SECRET-VALUE']"))
+        explanation = sv.safe_explanation(decision.primary_reason, decision.explanation)
+        self.assertNotIn("SECRET", explanation)
+        self.assertEqual(explanation, sv.INVALID_INPUT_EXPLANATION)
+        error = sv.safe_input_error(decision.error)
+        self.assertEqual(error, "Column 'Flow Duration' contains non-numeric values (the values are not shown).")
+        self.assertEqual(sv.safe_explanation("BENIGN_LOW_MALICIOUS_SCORE", "kept"), "kept")
+
+    def test_every_engine_error_kind_is_described_without_values(self):
+        from src.ml.prediction_engine import SchemaError
+        record = self.features.iloc[0].to_dict()
+        attempts = [{**record, "Flow Duration": "SECRET"}, {**record, "Flow Duration": True},
+                    {k: v for k, v in record.items() if k != "Flow Duration"},
+                    {**record, "SECRET-COLUMN": 1}, {**record, "Fwd Header Length.1": -99},
+                    {k: None for k in record}]
+        for attempt in attempts:
+            with self.subTest(attempt=len(attempt)):
+                with self.assertRaises(SchemaError) as caught:
+                    self.engine.prepare_features(attempt)
+                safe = sv.safe_input_error(str(caught.exception))
+                self.assertNotIn("SECRET", safe)
+                self.assertNotIn("-99", safe)
+                self.assertNotEqual(safe, "The record's features did not pass the prediction engine's validation.")
+        self.assertIsNone(sv.safe_input_error(None))
+
+    def test_ip_errors_hide_the_submitted_value(self):
+        from src.security.ip_blocklist import InvalidIPError, canonical_ip
+        expected = {"SECRET-IP": "not a valid", " ": "empty", "10.0.0.0/8": "address range",
+                    "fe80::1%eth0": "zone suffix", "0.0.0.0": "unspecified", "224.0.0.1": "multicast",
+                    "255.255.255.255": "broadcast", None: "no source IP was supplied", 5: "not text"}
+        for value, marker in expected.items():
+            with self.subTest(value=value):
+                with self.assertRaises(InvalidIPError) as caught:
+                    canonical_ip(value)
+                safe = sv.safe_ip_error(str(caught.exception))
+                self.assertIn(marker, safe)
+                for leaked in ("SECRET", "10.0.0.0", "eth0", "224.0.0.1"):
+                    self.assertNotIn(leaked, safe)
+
+    def test_unblock_message_does_not_echo_the_typed_value(self):
+        status, message = sv.unblock_ip(sv.create_session_ips(self.engine).blocklist, "SECRET-not-an-ip")
+        self.assertEqual(status, sv.INVALID_IP)
+        self.assertNotIn("SECRET", message)
+
+    def test_database_message_has_no_paths(self):
+        message = sv.database_error_message("The search failed")
+        self.assertTrue(message.startswith("The search failed: the event database could not be used"))
+        self.assertNotIn(":\\", message)
+        self.assertNotIn("/", message.replace("read-only", ""))
+
+    def test_submitted_column_names_are_truncated_in_messages(self):
+        long_name = "X" * 500
+        with self.assertRaises(CSVValidationError) as caught:
+            self.validate(self.features.assign(**{long_name: 1}))
+        self.assertIn("X" * 100 + "...", str(caught.exception))
+        self.assertNotIn("X" * 101, str(caught.exception))
+        many = self.features.assign(**{f"extra_{i}": 1 for i in range(30)})
+        with self.assertRaisesRegex(CSVValidationError, r"30 unexpected column\(s\).*and 10 more"):
+            self.validate(many)
+
+    def test_results_table_shows_safe_error_categories_but_outcomes_keep_originals(self):
+        prepared = self.validate(self.features.iloc[:3].assign(source_ip=["SECRET-IP", "10.0.0.0/8", "192.0.2.4"]))
+        bad = prepared.features.astype(object)
+        bad.loc[2, "Flow Duration"] = "SECRET-VALUE"                     # library input: INVALID_INPUT
+        outcomes = sv.create_session_ips(self.engine).process(bad, list(prepared.source_ips))
+        processed = sv.ProcessedBatch(run_id="r", processed_at=START, prepared=prepared,
+                                      outcomes=tuple(outcomes))
+        table = sv.outcomes_table(processed)
+        self.assertEqual(table["source_ip_error"].tolist()[:2],
+                         ["not a valid IPv4 or IPv6 address (the submitted value is not shown)",
+                          "an address range, not a single address"])
+        self.assertTrue(pd.isna(table["source_ip_error"].iloc[2]))         # valid IP: no error
+        self.assertEqual(table["policy_explanation"].iloc[2], sv.INVALID_INPUT_EXPLANATION)
+        self.assertIn("values are not shown", table["policy_error"].iloc[2])
+        rendered = table.to_csv(index=False) + sv.export_csv(table).decode("utf-8")
+        for leaked in ("SECRET", "10.0.0.0/8"):
+            self.assertNotIn(leaked, rendered)
+        self.assertIn("SECRET-IP", outcomes[0].source_ip_error)            # original kept internally
+        self.assertIn("SECRET-VALUE", outcomes[2].policy_decision.error)
+
+    def test_model_load_error_set(self):
+        import pickle
+        for expected in (OSError, ValueError, KeyError, TypeError, EOFError, pickle.UnpicklingError, ImportError):
+            self.assertTrue(issubclass(expected, sv.MODEL_LOAD_ERRORS), expected)
+        for bug in (AttributeError, NameError, ZeroDivisionError, AssertionError):
+            self.assertFalse(issubclass(bug, sv.MODEL_LOAD_ERRORS), bug)
+        for message in (sv.MODEL_UNAVAILABLE_MESSAGE, sv.MODEL_INTEGRITY_MESSAGE):
+            self.assertNotIn(str(DEFAULT_MODEL_PATH), message)
+            self.assertNotIn(".joblib", message)
+
+
+# --------------------------------------------------------------------------
+# Stage 13.3 follow-up - st.dataframe copies, database location, classification
+# --------------------------------------------------------------------------
+
+FORMULA_CASES = ("=1+1", "+1", "-2+3", "@SUM(A1)", " =1", "\t=1", "\r\n+1", "\x00@x", " -1",
+                 "﻿=1", "​+1")
+
+
+class TestSafeTable(ServicesTestCase):
+
+    def sample(self):
+        return pd.DataFrame({
+            "text": list(FORMULA_CASES) + ["ordinary", "'=already safe", "a=b"],
+            "score": [-0.5] * 14,
+            "count": pd.array([-3] * 13 + [None], dtype="Int64"),
+            "flag": [True, False] * 7,
+            "when": pd.to_datetime(["2026-01-01T00:00:00Z"] * 14),
+        }, index=[f"=row{i}" if i == 0 else f"row{i}" for i in range(14)])
+
+    def test_text_cells_index_and_labels_are_neutralised(self):
+        safe = sv.safe_table(self.sample().rename(columns={"text": "=label"}))
+        self.assertEqual(safe["'=label"].tolist(),
+                         ["'" + value for value in FORMULA_CASES] + ["ordinary", "'=already safe", "a=b"])
+        self.assertEqual(safe.index[0], "'=row0")
+        self.assertEqual(safe.index[1], "row1")
+
+    def test_numbers_booleans_and_dates_keep_their_types_and_values(self):
+        frame = self.sample()
+        safe = sv.safe_table(frame)
+        for column in ("score", "count", "flag", "when"):
+            self.assertEqual(safe[column].dtype, frame[column].dtype, column)
+            pd.testing.assert_series_equal(safe[column].reset_index(drop=True),
+                                           frame[column].reset_index(drop=True))
+
+    def test_no_double_prefix_and_same_rule_as_the_download(self):
+        frame = self.sample()
+        once = sv.safe_table(frame)
+        pd.testing.assert_frame_equal(sv.safe_table(once), once)                 # idempotent
+        self.assertEqual(sv.export_csv(frame), once.to_csv(index=False).encode("utf-8"))
+
+    def test_source_frame_is_never_modified(self):
+        frame = self.sample()
+        before = frame.copy(deep=True)
+        sv.safe_table(frame)
+        pd.testing.assert_frame_equal(frame, before)
+
+    def test_label_crosstab_and_processed_batch_are_unchanged(self):
+        labels = ["=SUM(1)"] + ["BENIGN"] * 49
+        processed = sv.process_batch(sv.create_session_ips(self.engine, clock=FakeClock()),
+                                     self.validate(self.features.assign(Label=labels,
+                                                                        record_id=["-cmd"] * 50)))
+        crosstab = sv.label_comparison(processed, self.engine.classes)["crosstab"]
+        crosstab_before = crosstab.copy(deep=True)
+        self.assertIn("'=SUM(1)", sv.safe_table(crosstab).index)
+        pd.testing.assert_frame_equal(crosstab, crosstab_before)
+        decision_table = sv.decision_table(processed)
+        self.assertEqual(set(sv.safe_table(decision_table)["record_id"]), {"'-cmd"})
+        self.assertEqual(processed.prepared.labels[0], "=SUM(1)")
+        self.assertEqual({o.record_id for o in processed.outcomes}, {"-cmd"})
+
+    def test_every_dashboard_table_goes_through_safe_table(self):
+        import re as _re
+        for page in sorted((ROOT / "dashboard").rglob("*.py")):
+            source = page.read_text(encoding="utf-8")
+            for call in _re.findall(r"st\.dataframe\(\s*([^\s(]+)", source):
+                if page.name == "ip_blocklist.py":
+                    continue                       # validated IPs and codes only - see the next test
+                self.assertEqual(call, "services.safe_table", f"{page.name}: st.dataframe({call}...")
+
+    def test_ip_blocklist_table_cannot_contain_formula_text(self):
+        """The blocklist table shows only canonical IPs, fixed codes, times and counts."""
+        from dashboard.pages import ip_blocklist
+        self.assertFalse({"first_trigger_record_id", "first_trigger_position"} & set(ip_blocklist.TABLE_COLUMNS))
+        addresses = list(sv.unique_documentation_ips(800)) + ["::1", "fe80::1", "10.0.0.1", "::ffff:192.0.2.1"]
+        ips = sv.create_session_ips(self.engine, clock=FakeClock())
+        for address in addresses:
+            ips.blocklist.apply_record(address, True, {"primary_reason": "ATTACK_HIGH_MALICIOUS_SCORE",
+                                                      "record_id": "=evil"})
+        for row in sv.blocklist_rows(ips.blocklist):
+            for column in ip_blocklist.TABLE_COLUMNS:
+                value = sv.label_ip(row["ip"]) if column == "ip" else row[column]
+                self.assertEqual(sv.neutralize_formula(value), value, (column, value))
+
+
+class TestDatabaseLocation(unittest.TestCase):
+
+    def test_default_database_is_described_without_an_absolute_path(self):
+        text = sv.database_location(sv.DEFAULT_DB_PATH)
+        self.assertEqual(text, "the default event database (logs/ips_events.db in the project folder)")
+        self.assertEqual(sv.database_location(str(sv.DEFAULT_DB_PATH)), text)
+        self.assertNotIn(str(ROOT), text)
+
+    def test_other_locations(self):
+        self.assertEqual(sv.database_location(ROOT / "logs" / "other.db"), "`logs/other.db` in the project folder")
+        with tempfile.TemporaryDirectory() as tmp:
+            text = sv.database_location(Path(tmp) / "SECRET-FOLDER" / "events.db")
+            self.assertEqual(text, "a custom event database location (set for this session; path not shown)")
+            self.assertNotIn("SECRET", text)
+            self.assertNotIn(tmp, text)
+
+    def test_describing_never_creates_or_changes_anything(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.db"
+            sv.database_location(path)
+            self.assertFalse(path.exists())
+        self.assertFalse(any((ROOT / "logs").glob("*.db*")))
+
+
+class TestArtifactFailureClassification(unittest.TestCase):
+    """AttributeError / IndexError count as a damaged model ONLY when raised inside pickle/joblib."""
+
+    @staticmethod
+    def raise_in_module(module_name, error):
+        namespace = {"__name__": module_name, "error": error}
+        exec(compile("def fail():\n    raise error\n", f"<{module_name}>", "exec"), namespace)
+        try:
+            namespace["fail"]()
+        except type(error) as caught:
+            return caught
+
+    def test_only_pickle_and_joblib_frames_count(self):
+        check = sv._raised_while_unpickling
+        for module in ("pickle", "_pickle", "joblib", "joblib.numpy_pickle"):
+            self.assertTrue(check(self.raise_in_module(module, IndexError("x"))), module)
+        for module in ("pickletools", "myapp.pickle_utils", "joblib_extra", "dashboard.services",
+                       "src.ml.prediction_engine", "sklearn.ensemble"):
+            self.assertFalse(check(self.raise_in_module(module, IndexError("x"))), module)
+        self.assertFalse(check(IndexError("never raised, no traceback")))
+
+    def test_errors_after_or_around_unpickling_propagate_unchanged(self):
+        # raised by the engine's own checks AFTER joblib.load() returned (real model load)
+        with mock.patch.object(PredictionEngine, "_check_loaded_pipeline", side_effect=AttributeError("bug")):
+            with self.assertRaises(AttributeError) as caught:
+                sv.load_engine()
+        self.assertNotIsInstance(caught.exception, sv.ModelArtifactError)
+        # raised by a stand-in for joblib.load that is not joblib code
+        with mock.patch("joblib.load", side_effect=IndexError("bug")):
+            with self.assertRaises(IndexError):
+                sv.load_engine()
+
+    def test_error_inside_the_real_unpickler_becomes_an_artifact_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp) / "model.joblib"
+            model.write_bytes(b"cbuiltins\nno_such_class_in_this_version\n.")
+            meta = json.loads(Path(sv.DEFAULT_METADATA_PATH).read_text(encoding="utf-8"))
+            meta["artifact"]["sha256"] = hashlib.sha256(model.read_bytes()).hexdigest()
+            meta_path = Path(tmp) / "meta.json"
+            meta_path.write_text(json.dumps(meta), encoding="utf-8")
+            with mock.patch("dashboard.services.PredictionEngine",
+                            lambda: PredictionEngine(model_path=model, metadata_path=meta_path)):
+                with self.assertRaises(sv.ModelArtifactError) as caught:
+                    sv.load_engine()
+        self.assertIsInstance(caught.exception.__cause__, AttributeError)     # original kept for the log
+        self.assertTrue(issubclass(sv.ModelArtifactError, sv.MODEL_LOAD_ERRORS))
 
 
 if __name__ == "__main__":

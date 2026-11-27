@@ -54,11 +54,47 @@ DUPLICATE_OF = "Fwd Header Length"
 
 
 class SchemaError(ValueError):
-    """Input records do not match the schema the model was trained on."""
+    """Input records do not match the schema the model was trained on.
+
+    positions : the 0-based positions of the offending records, when the
+                check is per record (otherwise None). The message is unchanged.
+    """
+
+    def __init__(self, message, positions=None):
+        super().__init__(message)
+        self.positions = None if positions is None else tuple(int(p) for p in positions)
 
 
 class ModelIntegrityError(RuntimeError):
     """The model file or its metadata failed an integrity check."""
+
+
+def numeric_values(values):
+    """The engine's rule for the VALUES of one feature column, without raising.
+
+    Returns (converted, invalid):
+      converted : the values as numbers (NaN where missing or invalid)
+      invalid   : True where a value was given but is not numeric
+
+    Missing: None / NaN, and the text "NaN" (any case). Numeric: numbers and
+    numeric text such as "80", " 1.5e3 ", "Infinity", "-inf" (surrounding
+    spaces are stripped). Everything else is invalid - including empty text
+    "" and markers such as "NA", "null" or "None", which are never guessed to
+    mean "missing". Booleans are handled separately by the engine.
+
+    The prediction engine uses this function itself, so callers that need a
+    per-value result (e.g. the dashboard's upload screening) apply exactly
+    the same rule.
+    """
+    values = values if isinstance(values, pd.Series) else pd.Series(values, dtype=object)
+    if values.dtype == object:
+        values = values.map(lambda v: v.strip() if isinstance(v, str) else v)
+    converted = pd.to_numeric(values, errors="coerce")
+    # A value was "given" if it is not None/NaN. Given values that could not
+    # be converted are errors (the text "NaN" is an explicit missing value).
+    explicit_nan_text = values.map(lambda v: isinstance(v, str) and v.lower() == "nan")
+    invalid = values.notna() & converted.isna() & ~explicit_nan_text
+    return converted, invalid
 
 
 def sha256_of_file(path):
@@ -186,26 +222,72 @@ class PredictionEngine:
         if pd.api.types.is_bool_dtype(values) or any(isinstance(v, (bool, np.bool_)) for v in values):
             raise SchemaError(f"Column '{name}' contains boolean values; numbers are required")
 
-        if values.dtype == object:
-            values = values.map(lambda v: v.strip() if isinstance(v, str) else v)
-
-        converted = pd.to_numeric(values, errors="coerce")
-        # A value was "given" if it is not None/NaN. Given values that could not
-        # be converted are errors (the text "NaN" is an explicit missing value).
         # Empty strings are rejected rather than guessed to mean "missing".
-        explicit_nan_text = values.map(lambda v: isinstance(v, str) and v.lower() == "nan")
-        invalid = values.notna() & converted.isna() & ~explicit_nan_text
+        converted, invalid = numeric_values(values)
         if invalid.any():
-            examples = values[invalid].head(3).tolist()
+            stripped = values.map(lambda v: v.strip() if isinstance(v, str) else v)
+            examples = stripped[invalid].head(3).tolist()
             raise SchemaError(f"Column '{name}' contains non-numeric values, e.g. {examples}")
         return converted
+
+    def _check_record_names(self, records):
+        """Validate the feature NAMES of every record in a list/tuple of dicts.
+
+        Each record must, on its own, have exactly the model's features after
+        stripping spaces around names (the identical copy "Fwd Header
+        Length.1" is optional). Without this check, pandas would build one
+        table from the union of all records' names, and a feature missing from
+        one record would be filled with NaN and imputed whenever another
+        record had it - the record would be accepted instead of rejected.
+
+        Returns the records with stripped names, plus a mask of the records
+        that supplied the optional duplicate column. Raises SchemaError naming
+        the record position(s); the message prefixes match the single-table
+        checks in prepare_features.
+        """
+        expected = set(self.feature_columns)
+        normalized, has_duplicate_copy = [], []
+        problems = {"duplicated": {}, "missing": {}, "unexpected": {}}
+        for position, record in enumerate(records):
+            names = [str(key).strip() for key in record]
+            clean = dict(zip(names, record.values()))
+            if len(clean) != len(names):              # e.g. " Flow Duration" and "Flow Duration"
+                problems["duplicated"][position] = sorted({n for n in names if names.count(n) > 1})
+            missing = [c for c in self.feature_columns if c not in clean]
+            if missing:
+                problems["missing"][position] = missing
+            unexpected = [n for n in clean if n not in expected and n != DUPLICATE_FEATURE]
+            if unexpected:
+                problems["unexpected"][position] = unexpected
+            normalized.append(clean)
+            has_duplicate_copy.append(DUPLICATE_FEATURE in clean)
+
+        def names_and_positions(found):
+            names = list(dict.fromkeys(n for listed in found.values() for n in listed))
+            return names, sorted(found)
+
+        if problems["duplicated"]:
+            names, positions = names_and_positions(problems["duplicated"])
+            raise SchemaError(f"Duplicated column names: {names} (record(s) at position {positions})",
+                              positions)
+        if problems["missing"]:
+            names, positions = names_and_positions(problems["missing"])
+            raise SchemaError(f"{len(names)} required feature(s) missing: {names} "
+                              f"(record(s) at position {positions})", positions)
+        if problems["unexpected"]:
+            names, positions = names_and_positions(problems["unexpected"])
+            raise SchemaError(f"Unexpected column(s) not used by the model: {names} "
+                              f"(record(s) at position {positions})", positions)
+        return normalized, np.asarray(has_duplicate_copy, dtype=bool)
 
     def prepare_features(self, records):
         """Validate records and return model-ready features.
 
         Steps (the same as training):
         1. strip spaces around column names (raw CIC-IDS2017 headers have them)
-        2. check for missing, duplicated or unexpected columns
+        2. check for missing, duplicated or unexpected columns - for a list of
+           dicts, every record on its own (a feature missing from one record
+           is never taken from another record and imputed)
         3. drop "Fwd Header Length.1" only if it equals "Fwd Header Length"
         4. convert to numbers, then float32, then +/-inf -> NaN
         5. put the columns in the training order
@@ -216,6 +298,11 @@ class PredictionEngine:
         Returns (features, missing_counts): a float32 DataFrame and the number of
         features per record that will be imputed.
         """
+        has_duplicate_copy = None              # None: every row has the columns of the table
+        if (isinstance(records, (list, tuple)) and records
+                and all(isinstance(r, dict) for r in records)):
+            # Each record's names are checked on its own BEFORE one table is built
+            records, has_duplicate_copy = self._check_record_names(records)
         frame = self._to_dataframe(records)
         frame.columns = [str(column).strip() for column in frame.columns]
 
@@ -239,6 +326,9 @@ class PredictionEngine:
         if DUPLICATE_FEATURE in frame.columns:
             a, b = numeric[DUPLICATE_FEATURE], numeric[DUPLICATE_OF]
             same = (a == b) | (a.isna() & b.isna())
+            if has_duplicate_copy is not None:
+                # Records that did not supply the optional copy have nothing to compare
+                same = same | ~pd.Series(has_duplicate_copy, index=same.index)
             if not same.all():
                 raise SchemaError(
                     f"'{DUPLICATE_FEATURE}' differs from '{DUPLICATE_OF}'; "
@@ -260,7 +350,8 @@ class PredictionEngine:
         all_missing = np.flatnonzero(missing_counts == len(self.feature_columns))
         if len(all_missing):
             raise SchemaError(
-                f"Record(s) at position {all_missing.tolist()} have no usable feature values"
+                f"Record(s) at position {all_missing.tolist()} have no usable feature values",
+                all_missing.tolist(),
             )
         return features, missing_counts
 

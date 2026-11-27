@@ -1,2 +1,15 @@
 [browser]
 gatherUsageStats = false
+
+[server]
+# Local academic tool: accept connections from this computer only (Streamlit's
+# default is every network interface). The dashboard has no login.
+address = "localhost"
+# Upload limit in MB, matching the dashboard's own 5 MB check, so a larger file
+# is refused by Streamlit before it is held in memory.
+maxUploadSize = 5
+
+[client]
+# Never show tracebacks or raw exception messages in the browser; they are
+# printed to the terminal running Streamlit, for the developer only.
+showErrorDetails = "none"
