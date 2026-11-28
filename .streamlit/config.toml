@@ -8,8 +8,73 @@ address = "localhost"
 # Upload limit in MB, matching the dashboard's own 5 MB check, so a larger file
 # is refused by Streamlit before it is held in memory.
 maxUploadSize = 5
+# Serves dashboard/static/ (the two self-hosted OFL fonts only) at /app/static/,
+# so the dashboard needs no Google Fonts or other external CDN and works offline.
+enableStaticServing = true
 
 [client]
 # Never show tracebacks or raw exception messages in the browser; they are
 # printed to the terminal running Streamlit, for the developer only.
 showErrorDetails = "none"
+
+# -- Visual design system ("Cobalt Signal") ------------------------------------
+# Shared by all five pages: colours, fonts, radii and the sidebar. Ivory page,
+# white panels, cobalt as the identity colour; turquoise, coral and violet are
+# accents. dashboard/ui.py only adds what theming cannot express.
+[theme]
+base = "light"
+primaryColor = "#2546F0"                 # cobalt - buttons, links, focus, active nav
+backgroundColor = "#FAF8F4"              # ivory page
+secondaryBackgroundColor = "#F1F2F7"     # cool neutral for widgets
+textColor = "#141A3A"                    # deep ink (about 16:1 on the page)
+linkColor = "#1F3BD6"
+borderColor = "#E3E1DA"
+showWidgetBorder = true
+baseRadius = "0.6rem"
+buttonRadius = "0.6rem"
+
+font = "Inter"
+headingFont = "Space Grotesk"
+baseFontSize = 15
+headingFontWeights = [650, 600, 600, 600, 600, 600]
+headingFontSizes = ["2.6rem", "1.55rem", "1.2rem", "1rem", "0.9rem", "0.8rem"]
+metricValueFontSize = "2rem"
+metricValueFontWeight = 600
+
+# Semantic colours (st.success / st.warning / st.error / st.info, :color[] text).
+# Decision colours: ALLOW teal, BLOCK coral, REVIEW violet - validated for
+# colour-vision deficiency and always shown with a text label.
+greenColor = "#0E9F7E"
+redColor = "#E04A3C"
+violetColor = "#7C5CFF"
+blueColor = "#2546F0"
+orangeColor = "#C77A12"
+yellowColor = "#C98A16"
+yellowBackgroundColor = "#FBF4E6"        # softer, warmer caution panels
+yellowTextColor = "#6E4A0E"
+blueBackgroundColor = "#EEF1FE"
+blueTextColor = "#1D33B8"
+grayColor = "#5B6280"
+
+# Brand categorical order (validated: CVD-safe adjacent pairs, >= 3:1 contrast).
+chartCategoricalColors = ["#2546F0", "#0EA5A4", "#F0584A", "#7C5CFF", "#B5862A", "#2E9BE0"]
+chartSequentialColors = ["#EEF1FE", "#DCE2FD", "#BCC7FB", "#97A7F8", "#7287F5", "#5068F2", "#2546F0", "#1F3BD6", "#1A30AD", "#142585"]
+
+dataframeBorderColor = "#E3E1DA"
+dataframeHeaderBackgroundColor = "#F4F3EF"
+dataframeHeaderTextColor = "#141A3A"
+
+[theme.sidebar]
+backgroundColor = "#FFFFFF"              # clean white navigation panel
+secondaryBackgroundColor = "#F4F5FA"
+borderColor = "#ECEAE4"
+
+[[theme.fontFaces]]
+family = "Inter"
+url = "app/static/fonts/Inter-latin-wght.woff2"
+weight = "100 900"
+
+[[theme.fontFaces]]
+family = "Space Grotesk"
+url = "app/static/fonts/SpaceGrotesk-latin-wght.woff2"
+weight = "300 700"

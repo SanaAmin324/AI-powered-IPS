@@ -5,6 +5,8 @@ the real st.file_uploader. Each test uses a database path that does not
 exist, which proves the page never writes the SQLite event log.
 """
 
+import html
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -433,7 +435,10 @@ class TestOverviewStillWorks(TrafficPageTestCase):
             overview.session_state[key] = state[key]
         overview.run()
         self.assertEqual(len(overview.exception), 0)
-        values = {m.label: m.value for m in overview.metric}
+        values = {}                                   # the Overview's count-up numerals (dashboard/ui.py)
+        for element in overview.html:
+            for label, value in re.findall(r'data-stat-label="([^"]*)" data-stat-value="([^"]*)"', element.value):
+                values[html.unescape(label)] = html.unescape(value)
         summary = sv.batch_summary(self.batches[0])
         self.assertEqual(values["Records processed"], "50")
         for action in sv.ACTION_NAMES:

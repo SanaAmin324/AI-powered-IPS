@@ -6,7 +6,9 @@ written to logs/.
 """
 
 import hashlib
+import html
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -50,8 +52,30 @@ def run_app(db_path=MISSING_DB, **state):
     return app
 
 
-def metric_values(app):
-    return {m.label: m.value for m in app.metric}
+STAT_PATTERN = re.compile(r'data-stat-label="([^"]*)" data-stat-value="([^"]*)"')
+
+
+def stat_values(app):
+    """Label -> value of every figure the Overview shows. The redesigned page draws its
+    figures as count-up numerals (st.html) instead of st.metric; each numeral carries
+    its exact value in data-stat-* attributes (see dashboard/ui.py numeral())."""
+    values = {}
+    for element in app.html:
+        for label, value in STAT_PATTERN.findall(element.value):
+            values[html.unescape(label)] = html.unescape(value)
+    return values
+
+
+def notice_texts(elements):
+    """Visible text of the designed notices (dashboard/ui.py notice()), which replace the
+    default st.warning boxes on the Overview page and in the sidebar."""
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", e.value)) for e in elements if "data-notice=" in e.value)
+
+
+def overview_messages(app):
+    """Text of native info boxes plus the designed empty states (data-message)."""
+    designed = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", e.value)) for e in app.html if "data-message=" in e.value)
+    return " ".join(i.value for i in app.info) + " " + designed
 
 
 class TestDashboardApp(unittest.TestCase):
@@ -60,7 +84,7 @@ class TestDashboardApp(unittest.TestCase):
         app = run_app()
         self.assertEqual(len(app.exception), 0, [e.value for e in app.exception])
         self.assertEqual(app.title[0].value, "Overview")
-        sidebar_text = " ".join(w.value for w in app.sidebar.warning)
+        sidebar_text = notice_texts(app.sidebar.html)          # designed notice, same disclaimer text
         self.assertIn("Academic simulation", sidebar_text)
         self.assertIn("uncalibrated", sidebar_text)
         self.assertIn("192.0.2.10", sidebar_text)
@@ -145,18 +169,18 @@ class TestOverviewPage(unittest.TestCase):
     def test_empty_session_and_missing_database(self):
         app = run_app(str(self.db))
         self.assertEqual(len(app.exception), 0, [e.value for e in app.exception])
-        values = metric_values(app)
+        values = stat_values(app)
         self.assertEqual(values["Model"], "Loaded")
         self.assertEqual(values["Model version"], "v1")
         self.assertEqual(values["Supported classes"], "12")
         for label in ("Records processed", "ALLOW", "BLOCK", "REVIEW", "Blocked IPs", "Events logged"):
             self.assertEqual(values[label], "0", label)
-        info = " ".join(i.value for i in app.info)
+        info = overview_messages(app)
         self.assertIn("No records have been processed", info)
         self.assertIn("No event database exists yet", info)
         self.assertFalse(self.db.exists())                   # viewing never creates the database
         self.assertEqual(len(app.dataframe), 0)
-        warnings = " ".join(w.value for w in app.warning)
+        warnings = notice_texts(app.main.html)
         self.assertIn("not a production firewall", warnings)
         self.assertIn("uncalibrated", warnings)
         self.assertIn("Unseen attack types", warnings)
@@ -166,14 +190,14 @@ class TestOverviewPage(unittest.TestCase):
         SQLiteEventStore(self.db).close()
         app = run_app(str(self.db))
         self.assertEqual(len(app.exception), 0)
-        self.assertEqual(metric_values(app)["Logged events (all sessions)"], "0")
-        self.assertIn("The event database is empty.", " ".join(i.value for i in app.info))
+        self.assertEqual(stat_values(app)["Logged events (all sessions)"], "0")
+        self.assertIn("The event database is empty.", overview_messages(app))
 
     def test_session_decisions_and_logged_events(self):
         state, batch = self.populated_session()
         app = run_app(str(self.db), **state)
         self.assertEqual(len(app.exception), 0, [e.value for e in app.exception])
-        values = metric_values(app)
+        values = stat_values(app)
         expected = {a: sum(o.final_action.value == a for o in batch.outcomes) for a in ("ALLOW", "BLOCK", "REVIEW")}
         self.assertEqual(values["Records processed"], "50")
         for action, count in expected.items():
@@ -186,8 +210,9 @@ class TestOverviewPage(unittest.TestCase):
         self.assertEqual(list(table.columns), ["Logged at (UTC)", "Source IP", "Predicted class",
                                                "Policy action", "Final action", "Enforcement"])
         self.assertTrue(table["Source IP"].str.contains("documentation / synthetic").all())
-        charts = [e for e in app.main if getattr(e, "type", None) == "vega_lite_chart"]
-        self.assertEqual(len(charts), 2)                     # activity over time + action distribution
+        charts = [e for e in app.main if getattr(e, "type", None) == "echarts_chart"]
+        self.assertEqual([c.key for c in charts], ["overview_flow_still", "overview_scores_still",
+                                                   "overview_activity_still"])   # flow, scores, activity
         captions = " ".join(c.value for c in app.caption)
         self.assertIn("logged", captions)
         self.assertIn("SYNTHETIC", captions)
@@ -195,7 +220,7 @@ class TestOverviewPage(unittest.TestCase):
     def test_processed_but_not_logged(self):
         state, _ = self.populated_session(log=False)
         app = run_app(str(self.db), **state)
-        values = metric_values(app)
+        values = stat_values(app)
         self.assertEqual((values["Records processed"], values["Events logged"]), ("50", "0"))
         self.assertFalse(self.db.exists())
 
@@ -225,7 +250,7 @@ class TestOverviewPage(unittest.TestCase):
 def displayed_text(app):
     """Everything the browser would show: messages, text and exception elements."""
     parts = []
-    for kind in ("error", "warning", "info", "success", "markdown", "caption", "exception"):
+    for kind in ("error", "warning", "info", "success", "markdown", "caption", "exception", "html"):
         parts += [str(getattr(element, "value", "")) for element in getattr(app, kind)]
     return "\n".join(parts)
 

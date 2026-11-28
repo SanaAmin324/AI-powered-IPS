@@ -30,16 +30,17 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import streamlit as st  # noqa: E402
 
-from dashboard import services  # noqa: E402
+from dashboard import services, ui  # noqa: E402
 from dashboard.pages import event_logs, ip_blocklist, overview, threat_assessment, traffic_analysis  # noqa: E402
 from src.database.event_store import DEFAULT_DB_PATH  # noqa: E402
 from src.ml.prediction_engine import ModelIntegrityError  # noqa: E402
 
-DISCLAIMER = (
-    "**Academic simulation.** No real traffic is blocked and no firewall is changed. "
-    "Scores are uncalibrated model scores, not real-world probabilities. Attack types "
-    "the model was never trained on are not reliably detected. The dataset contains no "
-    "source IPs; any documentation address (e.g. 192.0.2.10) shown here is synthetic."
+# The same disclaimer as a designed notice (title, body) for the sidebar.
+SIDEBAR_NOTICE = (
+    "Academic simulation.",
+    "No real traffic is blocked and no firewall is changed. Scores are uncalibrated model scores, not "
+    "real-world probabilities. Attack types the model was never trained on are not reliably detected. "
+    "The dataset contains no source IPs; any documentation address (e.g. 192.0.2.10) shown here is synthetic.",
 )
 
 
@@ -103,13 +104,16 @@ def build_pages():
 
 
 def main():
-    st.set_page_config(page_title="AI-IPS Security Dashboard", page_icon=":material/shield:",
+    # Local brand mark (favicon + sidebar logo): no icon is fetched from an external font server.
+    st.set_page_config(page_title="AI-IPS Security Dashboard", page_icon=str(ui.BRAND_MARK),
                        layout="wide")
+    st.logo(str(ui.BRAND_MARK), size="large")
     navigation = st.navigation(build_pages())
+    ui.inject_styles()                # shared design system (presentation only)
 
     with st.sidebar:
         st.markdown("### AI-IPS Security Dashboard")
-        st.warning(DISCLAIMER)
+        ui.render(ui.notice("simulation", *SIDEBAR_NOTICE))
 
     # Expected model-loading failures get a short, safe message; the full
     # exception goes to the terminal only. Other exceptions (code bugs) are not
@@ -131,6 +135,7 @@ def main():
         st.caption(f"Session blocklist: {len(st.session_state.ips.blocklist)} simulated block(s) "
                    "(in memory, lost when the session ends)")
         st.caption(f"Event database: {services.database_location(st.session_state.db_path)}")
+        ui.motion_preference()        # reports prefers-reduced-motion for canvas charts
 
     navigation.run()
 
