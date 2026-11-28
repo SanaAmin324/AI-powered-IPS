@@ -279,10 +279,9 @@ def _filtered_charts(db_path, filters):
 
 def _logging_status():
     st.subheader("Event logging in this session")
-    st.info("Events are **not** logged automatically. The dashboard does not yet provide a control for "
-            "writing a processed batch to this database; until one is added, this page only reads the "
-            "existing event history. (Duplicate protection already exists in the logging service: a "
-            "processed run can be written at most once.)")
+    st.info("Events are **not** logged automatically. Processed batches can be explicitly logged from "
+            "the **Traffic Analysis** page using its Event logging control. This page provides read-only "
+            "access to previously logged security events. Each processed run can be logged only once.")
     status = services.session_logging_status(st.session_state.get("processed_batches"),
                                              st.session_state.get("log_tracker"))
     if status.empty:
