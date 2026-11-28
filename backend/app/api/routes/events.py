@@ -37,8 +37,10 @@ router = APIRouter(tags=["Events"])
 def log_run(request: Request, body: EventLogRequest):
     """Writes every outcome of a processed run to the SQLite event database in one transaction
     and returns the store's ``batch_id``. Each run can be logged once. Runs are kept in memory
-    only (the most recent 200 by default), so a run evicted from the cache or created before a
-    server restart cannot be logged. Logging never changes the simulated blocklist."""
+    only, within two limits (by default at most 200 runs and 10,000 outcomes in total, see
+    GET /model/info api_limits); the oldest runs are evicted first. A run evicted from the cache -
+    logged or not - or created before a server restart cannot be logged (404). Logging never
+    changes the simulated blocklist."""
     state = request.app.state
     with state.lock:
         run = state.run_cache.get(body.run_id)

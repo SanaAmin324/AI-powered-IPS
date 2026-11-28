@@ -89,5 +89,6 @@ def model_info(request: Request):
             block_duration_seconds=blocklist.block_duration_seconds,
             protected_networks=[str(network) for network in blocklist.protected_networks],
         ),
-        api_limits={"max_batch_size": settings.max_batch_size, "run_cache_size": settings.run_cache_size},
+        api_limits={"max_batch_size": settings.max_batch_size, "run_cache_size": settings.run_cache_size,
+                    "run_cache_max_outcomes": settings.run_cache_max_outcomes},
     )

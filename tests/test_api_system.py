@@ -249,12 +249,13 @@ class TestSystemEndpoints(SharedClient):
             "block_duration_seconds": None, "protected_networks": [],
             "shared_by_all_api_clients": True, "separate_from_dashboard_sessions": True,
             "persistent": False})
-        self.assertEqual(body["api_limits"], {"max_batch_size": 1000, "run_cache_size": 200})
+        self.assertEqual(body["api_limits"], {"max_batch_size": 1000, "run_cache_size": 200,
+                                              "run_cache_max_outcomes": 10000})
 
     def test_api_limits_follow_settings(self):
-        with _client(ApiSettings(max_batch_size=25, run_cache_size=7)) as client:
+        with _client(ApiSettings(max_batch_size=25, run_cache_size=7, run_cache_max_outcomes=300)) as client:
             self.assertEqual(client.get("/model/info").json()["api_limits"],
-                             {"max_batch_size": 25, "run_cache_size": 7})
+                             {"max_batch_size": 25, "run_cache_size": 7, "run_cache_max_outcomes": 300})
 
 
 # ----------------------------------------------------------------------

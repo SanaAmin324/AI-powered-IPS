@@ -27,6 +27,16 @@ from src.security.ips_simulator import Enforcement
 from tests.test_ip_blocklist import START, FakeClock
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def logs_database_files():
+    """Name -> SHA-256 of every database file in the project's REAL logs/ folder. A legitimate
+    event database may exist there (it is created when a batch is logged); tests must never
+    create, change or remove such files."""
+    return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted((ROOT / "logs").glob("*.db*"))}
+
+
+LOGS_DATABASES_AT_IMPORT = logs_database_files()     # taken before any test of this module runs
 FIXTURE = Path(__file__).parent / "fixtures" / "sample_flows.csv"
 
 
@@ -701,7 +711,7 @@ class TestSafety(ServicesTestCase):
                                      "http", "os", "winreg"}, set())
 
     def test_no_database_file_left_in_logs(self):
-        self.assertFalse(any((ROOT / "logs").glob("*.db*")))
+        self.assertEqual(logs_database_files(), LOGS_DATABASES_AT_IMPORT)   # none created or changed
 
 
 # --------------------------------------------------------------------------
@@ -1209,11 +1219,13 @@ class TestDatabaseLocation(unittest.TestCase):
             self.assertNotIn(tmp, text)
 
     def test_describing_never_creates_or_changes_anything(self):
+        logs_before = logs_database_files()
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "events.db"
             sv.database_location(path)
             self.assertFalse(path.exists())
-        self.assertFalse(any((ROOT / "logs").glob("*.db*")))
+        sv.database_location(sv.DEFAULT_DB_PATH)               # describing the real default path too
+        self.assertEqual(logs_database_files(), logs_before)
 
 
 class TestArtifactFailureClassification(unittest.TestCase):

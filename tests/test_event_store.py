@@ -30,6 +30,16 @@ from tests.test_ip_blocklist import START, FakeClock
 from tests.test_security_events import build_outcomes
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def logs_database_files():
+    """Name -> SHA-256 of every database file in the project's REAL logs/ folder. A legitimate
+    event database may exist there (it is created when a batch is logged); tests must never
+    create, change or remove such files."""
+    return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted((ROOT / "logs").glob("*.db*"))}
+
+
+LOGS_DATABASES_AT_IMPORT = logs_database_files()     # taken before any test of this module runs
 FIXTURE = Path(__file__).parent / "fixtures" / "sample_flows.csv"
 
 
@@ -564,7 +574,7 @@ class TestEndToEndAndSafety(unittest.TestCase):
             self.assertEqual(bad, [], module.__name__)
 
     def test_no_database_file_left_in_logs(self):
-        self.assertFalse(any((ROOT / "logs").glob("*.db*")))
+        self.assertEqual(logs_database_files(), LOGS_DATABASES_AT_IMPORT)   # none created or changed
 
     def test_demo_runs_and_leaves_no_files(self):
         import contextlib

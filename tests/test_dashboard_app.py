@@ -24,6 +24,13 @@ from src.ml.prediction_engine import (DEFAULT_METADATA_PATH, DEFAULT_MODEL_PATH,
                                       PredictionEngine, sha256_of_file)
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def logs_database_files():
+    """Name -> SHA-256 of every database file in the project's REAL logs/ folder. A legitimate
+    event database may exist there (it is created when a batch is logged); tests must never
+    create, change or remove such files."""
+    return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted((ROOT / "logs").glob("*.db*"))}
 APP = str(ROOT / "dashboard" / "app.py")
 FIXTURE = ROOT / "tests" / "fixtures" / "sample_flows.csv"
 PAGE_TITLES = ["Overview", "Traffic Analysis", "Threat Assessment", "IP Blocklist",
@@ -364,6 +371,7 @@ class TestModelLoadingFailures(unittest.TestCase):
         self.assertSafeFailure(app, logged, sv.MODEL_INTEGRITY_MESSAGE, secrets=(str(self.dir), "0" * 64))
 
     def test_sidebar_and_overview_show_no_absolute_database_path(self):
+        logs_before = logs_database_files()
         app = run_app(db_path=str(self.dir / "SECRET-FOLDER" / "events.db"))
         sidebar = " ".join(c.value for c in app.sidebar.caption)
         self.assertIn("Event database: a custom event database location", sidebar)
@@ -373,7 +381,7 @@ class TestModelLoadingFailures(unittest.TestCase):
         sidebar = " ".join(c.value for c in default.sidebar.caption)
         self.assertIn("Event database: the default event database (logs/ips_events.db", sidebar)
         self.assertNotIn(str(ROOT), displayed_text(default))
-        self.assertFalse(any((ROOT / "logs").glob("*.db*")))     # nothing was created
+        self.assertEqual(logs_database_files(), logs_before)     # nothing created or changed
 
     def test_successful_loading(self):
         app = run_app()
