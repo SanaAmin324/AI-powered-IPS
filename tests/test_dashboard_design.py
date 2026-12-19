@@ -22,6 +22,7 @@ from streamlit.testing.v1 import AppTest
 from dashboard import services as sv
 from dashboard import ui
 from dashboard.pages import overview as ov
+from dashboard.pages import traffic_analysis as ta
 from src.ml.prediction_engine import PredictionEngine
 from src.security.threat_assessment import PolicyConfig
 
@@ -190,20 +191,20 @@ class TestMotionAndSanitiser(unittest.TestCase):
         for name in ui.ANIMATED_CLASSES:
             self.assertIn(f".{name}", block)
         self.assertIn("animation: none !important", block)
-        for css in (ui.BASE_CSS, ov.PAGE_CSS):
+        for css in (ui.BASE_CSS, ov.PAGE_CSS, ta.PAGE_CSS):
             for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
                 if re.search(r"(^|;)\s*animation\s*:", body) and "none" not in body:
                     self.assertTrue(any(f".{n}" in selector for n in ui.ANIMATED_CLASSES),
                                     f"animated rule not covered by reduced motion: {selector.strip()}")
 
     def test_no_continuous_motion(self):
-        for css in (ui.BASE_CSS, ov.PAGE_CSS):
+        for css in (ui.BASE_CSS, ov.PAGE_CSS, ta.PAGE_CSS):
             self.assertNotIn("infinite", css)
             self.assertNotIn("animation-iteration-count", css)
 
     def test_injected_css_survives_the_html_sanitiser(self):
         """st.html drops a <style> element whose text contains "<"; inline <svg> is removed too."""
-        for css in (ui.BASE_CSS.replace("<style>", "").replace("</style>", ""), ov.PAGE_CSS):
+        for css in (ui.BASE_CSS.replace("<style>", "").replace("</style>", ""), ov.PAGE_CSS, ta.PAGE_CSS):
             self.assertNotIn("<", css)
             self.assertNotIn("\x03", css)                    # a mangled \3C escape
         self.assertIn("'\\3C number\\3E'", ui.BASE_CSS)
@@ -379,7 +380,7 @@ class TestOtherBuilders(unittest.TestCase):
         self.assertEqual(stats_in(markup), {"Records processed": "50", "ALLOW": "8", "BLOCK": "35", "REVIEW": "7",
                                             "Blocked IPs": "35", "Events logged": "0"})
         self.assertEqual(re.findall(r'data-ring="(\d+)"', markup), ["16", "70", "14"])
-        self.assertEqual(re.findall(r'class="ov-pct">(\d+)%', markup), ["16", "70", "14"])
+        self.assertEqual(re.findall(r'class="aiips-pct">(\d+)%', markup), ["16", "70", "14"])
         empty = ov.vitals({**summary, "records_processed": 0, "final_actions": dict.fromkeys(ov.ACTIONS, 0)})
         self.assertEqual(re.findall(r'data-ring="(\d+)"', empty), ["0", "0", "0"])
         self.assertNotIn("%", text_of(empty))
@@ -423,7 +424,8 @@ class TestOtherBuilders(unittest.TestCase):
     def test_markup_contains_no_script_or_external_resources(self):
         summary = {"records_processed": 5, "final_actions": {"ALLOW": 1, "BLOCK": 3, "REVIEW": 1},
                    "blocked_ips": 1, "events_logged": 5}
-        for markup in (ui.BASE_CSS, ov.PAGE_CSS, ov.vitals(summary), ov.stage_rail(summary, 3, PolicyConfig()),
+        for markup in (ui.BASE_CSS, ov.PAGE_CSS, ta.PAGE_CSS, ta.stage_tracker(ta.stage_states(True, True, False)),
+                       ta.file_limits(77), ov.vitals(summary), ov.stage_rail(summary, 3, PolicyConfig()),
                        ov.fingerprint(True, sv.metadata_summary()), ov.decision_key(),
                        ov.family_legend([("BENIGN", "ALLOW", 1)]),
                        ov.ledger({"total_events": 1, "distinct_source_ips": 1, "events_without_valid_source_ip": 0})):

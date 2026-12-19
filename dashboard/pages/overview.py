@@ -12,13 +12,12 @@ malicious score, final action) and the event database. The stage rail shows the
 processing order; it is labelled as such and never suggests live traffic.
 """
 
-from collections import Counter
-
 import pandas as pd
 import streamlit as st
 
 from dashboard import services, ui
-from dashboard.ui import DECISIONS, esc
+from dashboard.ui import (DECISIONS, FAMILY_COLORS, SIMULATION_NOTICE, class_family, class_name, esc,  # noqa: F401
+                          family_legend, flow_counts, flow_height, flow_spec)
 from src.database.event_store import DEFAULT_DB_PATH, EventStoreError
 
 RECENT_EVENT_COLUMNS = {
@@ -37,26 +36,11 @@ FILTER_ALL = "All"
 FILTER_OPTIONS = (FILTER_ALL,) + ACTIONS
 RECENT_LIMIT = 10
 
-# Predicted-class families for the flow diagram (validated palette; every node is
-# also labelled with its class name and count, so colour is never the only cue).
-FAMILY_COLORS = {"benign": ui.TURQUOISE, "dos": ui.COBALT, "web": "#B5862A", "brute": "#A8489A",
-                 "other": "#7A819C", "invalid": "#B8BCCB"}
-FAMILY_LABELS = {"benign": "Benign", "dos": "DoS", "web": "Web attack", "brute": "Brute force",
-                 "other": "Other attack", "invalid": "Invalid input"}
-
 # No "<" may appear in injected CSS: st.html's sanitiser drops a <style> element
 # whose text contains one.
 PAGE_CSS = """
-.st-key-ov_hero { border-radius: 24px; padding: 2.1rem 2.3rem 5.6rem;
-  background: radial-gradient(circle at 1px 1px, rgba(255,255,255,.13) 1px, transparent 1.5px) 0 0 / 18px 18px,
-              linear-gradient(118deg, #1C36D9 0%, #2546F0 52%, #4A3DE6 100%);
-  box-shadow: 0 30px 60px -42px rgba(28,54,217,.75); }
-.st-key-ov_hero h1 { color: #FFFFFF; font-size: clamp(3rem, 5.6vw, 4.6rem); line-height: .95; letter-spacing: -.045em;
-  font-weight: 650; padding: .1rem 0 .55rem; }
-.st-key-ov_hero .aiips-eyebrow { color: #BFD0FF; }
-.ov-lede { color: #DCE4FF; font-size: 1.04rem; line-height: 1.6; max-width: 46ch; margin: 0 0 1.1rem; }
-.ov-lede strong { color: #FFFFFF; font-weight: 600; }
-
+.st-key-ov_hero { padding: 2.1rem 2.3rem 5.6rem; }
+.st-key-ov_hero h1 { font-size: clamp(3rem, 5.6vw, 4.6rem); line-height: .95; letter-spacing: -.045em; }
 .ov-fp { background: rgba(8,16,92,.28); border: 1px solid rgba(255,255,255,.22); border-radius: 18px;
   padding: 1rem 1.1rem 1.05rem; color: #FFFFFF; }
 .ov-fp-top { display:flex; justify-content:space-between; align-items:center; gap:.6rem; margin-bottom:.8rem;
@@ -78,27 +62,6 @@ PAGE_CSS = """
 .ov-fp-hash { margin:.75rem 0 0; font: 500 .7rem/1.55 Consolas, "Cascadia Mono", ui-monospace, monospace;
   color:#C2CEFF; word-spacing:.25em; }
 
-.ov-vitals { position: relative; z-index: 3; margin: -4.6rem 1.6rem .5rem; display:grid;
-  grid-template-columns: minmax(0,1fr) minmax(0,2.4fr) minmax(0,1fr) minmax(0,1fr); background:#FFFFFF;
-  border-radius: 20px; overflow: hidden; box-shadow: 0 26px 50px -30px rgba(23,35,140,.5), 0 0 0 1px rgba(20,26,58,.05); }
-.ov-v { padding: 1.1rem 1.3rem 1.05rem; min-width:0; display:flex; flex-direction:column; gap:.45rem; }
-.ov-v + .ov-v { border-left: 1px solid var(--aiips-rule); }
-.ov-v-cobalt { background: var(--aiips-cobalt); color:#FFFFFF; }
-.ov-v-cobalt .ov-lbl, .ov-v-cobalt .ov-sub { color: rgba(255,255,255,.86); }
-.ov-v-coral { background: #FDEDEA; color: #9E2E24; }
-.ov-v-coral .ov-lbl, .ov-v-coral .ov-sub { color: #8F3A30; }
-.ov-lbl { font: 600 .68rem/1.2 var(--aiips-display); letter-spacing:.13em; text-transform:uppercase; color: var(--aiips-muted); }
-.ov-sub { font-size:.76rem; line-height:1.4; color: var(--aiips-muted); }
-.ov-mix { display:grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap:.8rem; }
-.ov-mix-item { display:flex; gap:.65rem; align-items:center; min-width:0; }
-.ov-mix-item > div { display:flex; flex-direction:column; gap:.35rem; min-width:0; }
-.ov-mix-item .aiips-ring { transition: transform .2s ease; }
-.ov-mix-item:hover .aiips-ring { transform: scale(1.08); }
-.ov-pct { font-size:.76rem; color: var(--aiips-muted); margin-left:.3rem; font-variant-numeric: tabular-nums; }
-
-[class*="st-key-ov_panel_"] { background:#FFFFFF; border:1px solid #E9E6DF; border-radius: 20px;
-  padding: 1.2rem 1.4rem 1rem; box-shadow: 0 1px 0 rgba(20,26,58,.03); }
-
 .ov-rail { display:flex; flex-wrap:wrap; align-items:center; row-gap:.55rem; margin:.8rem 0 .2rem; }
 .ov-stage { display:inline-flex; gap:.4rem; align-items:center; padding:.42rem .62rem; border-radius:.6rem;
   background:#F2F4FE; font-size:.8rem; color: var(--aiips-ink); white-space:nowrap; }
@@ -107,12 +70,10 @@ PAGE_CSS = """
   background: linear-gradient(90deg, var(--aiips-cobalt), var(--aiips-turquoise)); transform-origin: left center; }
 .ov-wire::after { content:""; position:absolute; right:-1px; top:-3.5px; width:7px; height:7px;
   border-top:2px solid var(--aiips-turquoise); border-right:2px solid var(--aiips-turquoise); transform: rotate(45deg); }
-.ov-legend { display:flex; flex-wrap:wrap; gap:.35rem 1.1rem; font-size:.78rem; color: var(--aiips-muted); margin:.55rem 0 0; }
-.ov-legend i { display:inline-block; width:10px; height:10px; border-radius:3px; background: var(--c);
-  margin-right:.4rem; vertical-align:-1px; }
-.ov-legend b { font-weight:600; color: var(--aiips-ink); }
 .ov-insight { margin:.35rem 0 0; font-size:.84rem; color: var(--aiips-muted); }
 .ov-insight strong { color: #5B3FD9; }
+
+.ov-vitals { margin: -4.6rem 1.6rem .5rem; grid-template-columns: minmax(0,1fr) minmax(0,2.9fr) minmax(0,1fr) minmax(0,1fr); }
 
 .ov-ledger { display:grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap:.8rem; margin:.9rem 0 .3rem;
   padding-bottom:.8rem; border-bottom: 1px dashed var(--aiips-rule); }
@@ -125,15 +86,12 @@ PAGE_CSS = """
 
 @media (max-width: 1100px) {
   .ov-vitals { grid-template-columns: repeat(2, minmax(0,1fr)); margin: -4.4rem .8rem .5rem; }
-  .ov-v-mixcell { grid-column: span 2; order: 3; border-left: 0 !important; border-top: 1px solid var(--aiips-rule); }
   .ov-fp-meta { grid-template-columns: repeat(2, minmax(0,1fr)); }
 }
 @media (max-width: 640px) {
-  .st-key-ov_hero { padding: 1.5rem 1.2rem 5.2rem; border-radius: 18px; }
+  .st-key-ov_hero { padding: 1.5rem 1.2rem 5.2rem; }
   .ov-vitals { grid-template-columns: 1fr; margin: -4.2rem .4rem .5rem; }
-  .ov-v + .ov-v { border-left: 0; border-top: 1px solid var(--aiips-rule); }
-  .ov-v-mixcell { grid-column: auto; order: 0; }
-  .ov-mix, .ov-ledger, .ov-key { grid-template-columns: 1fr; }
+  .ov-ledger, .ov-key { grid-template-columns: 1fr; }
   .ov-wire { display: none; }
   .ov-rail { gap: .4rem; }
 }
@@ -144,69 +102,6 @@ PAGE_CSS = """
 
 def session_outcomes(processed_batches):
     return [outcome for batch in (processed_batches or ()) for outcome in batch.outcomes]
-
-
-def class_name(outcome):
-    return outcome.policy_decision.predicted_class or services.INVALID_CLASS_LABEL
-
-
-def class_family(name):
-    if name == "BENIGN":
-        return "benign"
-    if name == services.INVALID_CLASS_LABEL:
-        return "invalid"
-    if name.startswith(("DoS", "DDoS")):
-        return "dos"
-    if name.startswith("Web Attack"):
-        return "web"
-    if name.endswith("Patator"):
-        return "brute"
-    return "other"
-
-
-def flow_counts(outcomes):
-    """[(predicted class, final action, records)] ordered so that the diagram has few
-    crossings: grouped by final action, then by size."""
-    counts = Counter((class_name(o), o.final_action.value) for o in outcomes)
-    return sorted(((c, a, n) for (c, a), n in counts.items()),
-                  key=lambda row: (ACTIONS.index(row[1]), -row[2], row[0]))
-
-
-def flow_spec(rows, reduced=True):
-    """Sankey: predicted classes (left) -> final actions (right). Returns
-    (spec, node names, links) so a selection can be mapped back to an action."""
-    classes = list(dict.fromkeys(row[0] for row in rows))
-    class_totals = Counter()
-    action_totals = Counter()
-    for name, action, n in rows:
-        class_totals[name] += n
-        action_totals[action] += n
-    actions = [a for a in ACTIONS if action_totals[a]]
-    nodes = ([{"name": c, "depth": 0, "itemStyle": {"color": FAMILY_COLORS[class_family(c)]},
-               "label": {"formatter": f"{c}   {class_totals[c]}"}} for c in classes]
-             + [{"name": a, "depth": 1, "itemStyle": {"color": DECISIONS[a]["color"]},
-                 "label": {"formatter": f"{a}   {action_totals[a]}", "position": "right", "fontSize": 15,
-                           "fontWeight": 700, "fontFamily": "Space Grotesk", "color": DECISIONS[a]["ink"]}}
-                for a in actions])
-    links = [{"source": c, "target": a, "value": int(n)} for c, a, n in rows]
-    spec = {
-        "tooltip": {"trigger": "item", "valueFormatter": "%,d records"},
-        "series": [{
-            "type": "sankey", "left": 4, "right": 130, "top": 6, "bottom": 6,
-            "nodeWidth": 14, "nodeGap": 9, "layoutIterations": 0, "draggable": False,
-            "selectedMode": "single", "emphasis": {"focus": "adjacency", "lineStyle": {"opacity": 0.62}},
-            "lineStyle": {"color": "gradient", "opacity": 0.34, "curveness": 0.55},
-            "label": {"color": ui.INK, "fontSize": 12, "fontWeight": 500},
-            "select": {"itemStyle": {"borderColor": ui.INK, "borderWidth": 1.5}},
-            "data": nodes, "links": links,
-        }],
-        **ui.chart_motion(reduced, duration=1100),
-    }
-    return spec, [n["name"] for n in nodes], links
-
-
-def flow_height(rows):
-    return max(340, 34 * len({row[0] for row in rows}) + 24)
 
 
 def flow_selected_action(selection, nodes, links, current=FILTER_ALL):
@@ -383,22 +278,13 @@ def fingerprint(engine_loaded, meta):
 
 def vitals(summary):
     """The overlapping session bar: records, decision mix (ring gauges), blocked IPs, logged."""
-    final, total = summary["final_actions"], summary["records_processed"]
-    mix = "".join(
-        f'<div class="ov-mix-item">{ui.ring(ui.percent(final[a], total), DECISIONS[a]["color"], 380 + i * 120)}'
-        f'<div>{ui.chip(a)}<div>{ui.numeral(final[a], a, size="md", delay_ms=380 + i * 120)}'
-        f'<span class="ov-pct">{ui.percent(final[a], total) if total else "–"}{"%" if total else ""}</span>'
-        f'</div></div></div>' for i, a in enumerate(ACTIONS))
-    return f"""
-<div class="ov-vitals aiips-rise" style="--rise:220ms">
-  <div class="ov-v ov-v-cobalt"><span class="ov-lbl">Records processed</span>
-    {ui.numeral(total, "Records processed", size="xl", delay_ms=250)}<span class="ov-sub">in this browser session</span></div>
-  <div class="ov-v ov-v-mixcell"><span class="ov-lbl">Decision mix</span><div class="ov-mix">{mix}</div></div>
-  <div class="ov-v ov-v-coral"><span class="ov-lbl">Blocked IPs</span>
-    {ui.numeral(summary["blocked_ips"], "Blocked IPs", size="xl", delay_ms=600)}<span class="ov-sub">simulated, in memory only</span></div>
-  <div class="ov-v"><span class="ov-lbl">Events logged</span>
-    {ui.numeral(summary["events_logged"], "Events logged", size="xl", delay_ms=700)}<span class="ov-sub">only when a batch is logged</span></div>
-</div>"""
+    total = summary["records_processed"]
+    return ui.stat_bar([
+        ui.stat_cell("Records processed", total, "in this browser session", tone="cobalt", delay_ms=250),
+        ui.mix_cell("Decision mix", summary["final_actions"], total),
+        ui.stat_cell("Blocked IPs", summary["blocked_ips"], "simulated, in memory only", tone="coral", delay_ms=600),
+        ui.stat_cell("Events logged", summary["events_logged"], "only when a batch is logged", delay_ms=700),
+    ], "ov-vitals")
 
 
 def stage_rail(summary, class_count, policy=None):
@@ -418,16 +304,9 @@ def stage_rail(summary, class_count, policy=None):
     return f'<div class="ov-rail" aria-label="Processing stages in order">{"".join(parts)}</div>'
 
 
-def family_legend(rows):
-    present = list(dict.fromkeys(class_family(r[0]) for r in rows))
-    items = "".join(f'<span><i style="--c:{FAMILY_COLORS[f]}"></i>{FAMILY_LABELS[f]}</span>' for f in present)
-    return (f'<div class="ov-legend"><b>Predicted class</b>{items}<b>Final action</b>'
-            + "".join(f'<span><i style="--c:{DECISIONS[a]["color"]}"></i>{a}</span>' for a in ACTIONS) + "</div>")
-
-
 def ledger(stats):
     return ('<div class="ov-ledger aiips-rise" style="--rise:150ms">'
-            + "".join(f'<div class="ov-led"><span class="ov-lbl">{esc(label)}</span>'
+            + "".join(f'<div class="ov-led"><span class="aiips-lbl">{esc(label)}</span>'
                       f'{ui.numeral(stats[key], label, size="lg", delay_ms=i * 120)}</div>'
                       for i, (label, key) in enumerate((("Logged events (all sessions)", "total_events"),
                                                         ("Distinct source IPs", "distinct_source_ips"),
@@ -441,9 +320,6 @@ def decision_key():
     return f'<p class="ov-key-title">How to read a decision</p><div class="ov-key">{items}</div>'
 
 
-SIMULATION_NOTICE = ("Academic simulation, not a production firewall.",
-                     "No real traffic is blocked. All scores are uncalibrated model scores, not real-world "
-                     "probabilities.")
 UNSEEN_NOTICE = ("Unseen attack types:",
                  "the model only knows 12 classes from CIC-IDS2017 (Monday-Thursday). Attacks it was never "
                  "trained on (e.g. PortScan, DDoS, Bot) may be classified as a known class or as BENIGN, and "
@@ -467,7 +343,7 @@ def _hero(engine_loaded, meta):
         with story:
             ui.render(ui.eyebrow("AI-powered intrusion prevention · local academic simulation"))
             st.title("Overview")
-            ui.render('<p class="ov-lede aiips-rise" style="--rise:80ms">Each uploaded flow record is validated, '
+            ui.render('<p class="aiips-lede aiips-rise" style="--rise:80ms">Each uploaded flow record is validated, '
                       'scored by the saved random-forest model and resolved into an <strong>ALLOW</strong>, '
                       '<strong>BLOCK</strong> or <strong>REVIEW</strong> decision. Blocking is simulated and '
                       'event logging happens only when you ask for it.</p>'

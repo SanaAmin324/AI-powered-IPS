@@ -22,9 +22,12 @@ already computed; this module turns them into markup.
 import html
 import numbers
 import urllib.parse
+from collections import Counter
 from pathlib import Path
 
 import streamlit as st
+
+from dashboard.services import ACTION_NAMES as ACTIONS, INVALID_CLASS_LABEL
 
 BRAND_MARK = Path(__file__).resolve().parent / "assets" / "aiips-mark.svg"
 
@@ -65,6 +68,7 @@ _ICON_PATHS = {
     "check": "M5 12.5l4.2 4.2L19 7",
     "pulse": "M3 13h4l3-7 4 12 3-7h4",
     "shield": "M12 3l7 3v5c0 4.6-3 8.4-7 10-4-1.6-7-5.4-7-10V6z",
+    "info": "M12 11v6.5M12 6.5v.4",
     "alert": "M12 4l9 16H3zM12 10v4.5M12 17.3v.2",
 }
 
@@ -148,8 +152,9 @@ def ring(percentage, color, delay_ms=0, size=48):
 
 
 def notice(kind, title, body, tone="light"):
-    """Designed notice (replaces default alert boxes). kind: 'simulation' or 'caution'."""
-    glyph = {"simulation": "shield", "caution": "alert"}[kind]
+    """Designed notice (replaces default alert boxes). kind: 'simulation', 'caution', 'info' or
+    'success'. Real errors stay st.error()."""
+    glyph = {"simulation": "shield", "caution": "alert", "info": "info", "success": "check"}[kind]
     return (f'<div class="aiips-notice aiips-notice-{tone}" role="note" data-notice="{esc(kind)}">'
             f'<span class="aiips-notice-mark">{icon(glyph, 16)}</span><div><strong>{esc(title)}</strong> '
             f'<span>{esc(body)}</span></div></div>')
@@ -169,6 +174,11 @@ def empty_state(title, body):
 def panel_heading(title, note=None):
     note_html = f'<span>{esc(note)}</span>' if note else ""
     return f'<div class="aiips-ph"><h3>{esc(title)}</h3>{note_html}</div>'
+
+
+SIMULATION_NOTICE = ("Academic simulation, not a production firewall.",
+                     "No real traffic is blocked. All scores are uncalibrated model scores, not real-world "
+                     "probabilities.")
 
 
 def render(markup):
@@ -218,6 +228,116 @@ def chart_motion(reduced, duration=900):
         return {"animation": False}
     return {"animation": True, "animationDuration": duration, "animationEasing": "cubicOut",
             "animationDurationUpdate": 450, "animationEasingUpdate": "cubicInOut"}
+
+
+# -- prediction -> decision flow diagram ---------------------------------------------
+# Predicted-class families for the flow diagram (validated palette; every node is
+# also labelled with its class name and count, so colour is never the only cue).
+FAMILY_COLORS = {"benign": TURQUOISE, "dos": COBALT, "web": "#B5862A", "brute": "#A8489A",
+                 "other": "#7A819C", "invalid": "#B8BCCB"}
+FAMILY_LABELS = {"benign": "Benign", "dos": "DoS", "web": "Web attack", "brute": "Brute force",
+                 "other": "Other attack", "invalid": "Invalid input"}
+
+
+def class_name(outcome):
+    return outcome.policy_decision.predicted_class or INVALID_CLASS_LABEL
+
+
+def class_family(name):
+    if name == "BENIGN":
+        return "benign"
+    if name == INVALID_CLASS_LABEL:
+        return "invalid"
+    if name.startswith(("DoS", "DDoS")):
+        return "dos"
+    if name.startswith("Web Attack"):
+        return "web"
+    if name.endswith("Patator"):
+        return "brute"
+    return "other"
+
+
+def flow_counts(outcomes):
+    """[(predicted class, final action, records)] ordered so that the diagram has few
+    crossings: grouped by final action, then by size."""
+    counts = Counter((class_name(o), o.final_action.value) for o in outcomes)
+    return sorted(((c, a, n) for (c, a), n in counts.items()),
+                  key=lambda row: (ACTIONS.index(row[1]), -row[2], row[0]))
+
+
+def flow_spec(rows, reduced=True, selectable=True, label_space=130):
+    """Sankey: predicted classes (left) -> final actions (right). Returns
+    (spec, node names, links) so a selection can be mapped back to an action.
+    selectable=False for pages where clicking has no effect. label_space: pixels kept
+    free on the right for the action labels."""
+    classes = list(dict.fromkeys(row[0] for row in rows))
+    class_totals = Counter()
+    action_totals = Counter()
+    for name, action, n in rows:
+        class_totals[name] += n
+        action_totals[action] += n
+    actions = [a for a in ACTIONS if action_totals[a]]
+    nodes = ([{"name": c, "depth": 0, "itemStyle": {"color": FAMILY_COLORS[class_family(c)]},
+               "label": {"formatter": f"{c}   {class_totals[c]}"}} for c in classes]
+             + [{"name": a, "depth": 1, "itemStyle": {"color": DECISIONS[a]["color"]},
+                 "label": {"formatter": f"{a}   {action_totals[a]}", "position": "right", "fontSize": 15,
+                           "fontWeight": 700, "fontFamily": "Space Grotesk", "color": DECISIONS[a]["ink"]}}
+                for a in actions])
+    links = [{"source": c, "target": a, "value": int(n)} for c, a, n in rows]
+    spec = {
+        "tooltip": {"trigger": "item", "valueFormatter": "%,d records"},
+        "series": [{
+            "type": "sankey", "left": 4, "right": label_space, "top": 6, "bottom": 6,
+            "nodeWidth": 14, "nodeGap": 9, "layoutIterations": 0, "draggable": False,
+            "selectedMode": "single" if selectable else False, "emphasis": {"focus": "adjacency", "lineStyle": {"opacity": 0.62}},
+            "lineStyle": {"color": "gradient", "opacity": 0.34, "curveness": 0.55},
+            "label": {"color": INK, "fontSize": 12, "fontWeight": 500},
+            "select": {"itemStyle": {"borderColor": INK, "borderWidth": 1.5}},
+            "data": nodes, "links": links,
+        }],
+        **chart_motion(reduced, duration=1100),
+    }
+    return spec, [n["name"] for n in nodes], links
+
+
+def flow_height(rows):
+    return max(340, 34 * len({row[0] for row in rows}) + 24)
+
+
+def family_legend(rows):
+    present = list(dict.fromkeys(class_family(r[0]) for r in rows))
+    items = "".join(f'<span><i style="--c:{FAMILY_COLORS[f]}"></i>{FAMILY_LABELS[f]}</span>' for f in present)
+    return (f'<div class="aiips-legend"><b>Predicted class</b>{items}<b>Final action</b>'
+            + "".join(f'<span><i style="--c:{DECISIONS[a]["color"]}"></i>{a}</span>' for a in ACTIONS) + "</div>")
+
+
+# -- stat bar and decision mix ------------------------------------------------------
+
+def stat_cell(label, value, sub="", tone=None, delay_ms=0):
+    """One large figure of a stat bar. tone: None, 'cobalt' or 'coral'."""
+    style = f" aiips-stat-{tone}" if tone else ""
+    return (f'<div class="aiips-stat{style}"><span class="aiips-lbl">{esc(label)}</span>'
+            f'{numeral(value, label, size="xl", delay_ms=delay_ms)}<span class="aiips-sub">{esc(sub)}</span></div>')
+
+
+def decision_mix(counts, total, stat_prefix=""):
+    """ALLOW / BLOCK / REVIEW counts with ring gauges and their share of `total`."""
+    items = "".join(
+        f'<div class="aiips-mix-item">{ring(percent(counts[a], total), DECISIONS[a]["color"], 380 + i * 120)}'
+        f'<div>{chip(a)}<div>{numeral(counts[a], stat_prefix + a, size="md", delay_ms=380 + i * 120)}'
+        f'<span class="aiips-pct">{percent(counts[a], total) if total else "–"}{"%" if total else ""}</span>'
+        f'</div></div></div>' for i, a in enumerate(ACTIONS))
+    return f'<div class="aiips-mix">{items}</div>'
+
+
+def mix_cell(label, counts, total, stat_prefix=""):
+    return (f'<div class="aiips-stat aiips-stat-mixcell"><span class="aiips-lbl">{esc(label)}</span>'
+            f'{decision_mix(counts, total, stat_prefix)}</div>')
+
+
+def stat_bar(cells, css_class=""):
+    """White summary bar. The page's own CSS sets its columns and margins via css_class."""
+    return f'<div class="aiips-bar {css_class} aiips-rise" style="--rise:220ms">{"".join(cells)}</div>'
 
 
 # -- global stylesheet --------------------------------------------------------------
@@ -286,6 +406,8 @@ BASE_CSS = f"""
 .aiips-notice-light {{ background: #FFFFFF; border: 1px solid var(--aiips-rule); color: var(--aiips-muted); }}
 .aiips-notice-light strong {{ color: var(--aiips-ink); }}
 .aiips-notice-light .aiips-notice-mark {{ background: #FFF1E4; color: #B5641A; }}
+.aiips-notice-light[data-notice="info"] .aiips-notice-mark {{ background: #EEF1FE; color: {COBALT}; }}
+.aiips-notice-light[data-notice="success"] .aiips-notice-mark {{ background: #E3F5EF; color: #0A7A61; }}
 .aiips-notice-dark {{ background: rgba(255,255,255,.1); border: 1px solid rgba(255,255,255,.24); color: #DCE4FF; }}
 .aiips-notice-dark strong {{ color: #FFFFFF; }}
 .aiips-notice-dark .aiips-notice-mark {{ background: #FFFFFF; color: {COBALT}; }}
@@ -302,6 +424,58 @@ BASE_CSS = f"""
 .aiips-ph h3 {{ margin:0; padding:0; font: 600 1.15rem/1.25 var(--aiips-display); letter-spacing:-.01em;
   color: var(--aiips-ink); }}
 .aiips-ph span {{ font-size:.82rem; color: var(--aiips-muted); }}
+
+/* page header: cobalt band with a dot grid */
+.st-key-ov_hero, .st-key-ta_hero {{ border-radius: 24px;
+  background: radial-gradient(circle at 1px 1px, rgba(255,255,255,.13) 1px, transparent 1.5px) 0 0 / 18px 18px,
+              linear-gradient(118deg, #1C36D9 0%, #2546F0 52%, #4A3DE6 100%);
+  box-shadow: 0 30px 60px -42px rgba(28,54,217,.75); }}
+.st-key-ov_hero h1, .st-key-ta_hero h1 {{ color: #FFFFFF; font-weight: 650; padding: .1rem 0 .55rem; }}
+.st-key-ov_hero .aiips-eyebrow, .st-key-ta_hero .aiips-eyebrow {{ color: #BFD0FF; }}
+.aiips-lede {{ color: #DCE4FF; font-size: 1.04rem; line-height: 1.6; max-width: 46ch; margin: 0 0 1.1rem; }}
+.aiips-lede strong {{ color: #FFFFFF; font-weight: 600; }}
+/* stat bar, decision mix, panels, flow legend */
+.aiips-bar {{ position: relative; z-index: 3; display:grid; background:#FFFFFF;
+  border-radius: 20px; overflow: hidden; box-shadow: 0 26px 50px -30px rgba(23,35,140,.5), 0 0 0 1px rgba(20,26,58,.05); }}
+.aiips-stat {{ padding: 1.1rem 1.3rem 1.05rem; min-width:0; display:flex; flex-direction:column; gap:.45rem; }}
+.aiips-stat + .aiips-stat {{ border-left: 1px solid var(--aiips-rule); }}
+.aiips-stat-cobalt {{ background: var(--aiips-cobalt); color:#FFFFFF; }}
+.aiips-stat-cobalt .aiips-lbl, .aiips-stat-cobalt .aiips-sub {{ color: rgba(255,255,255,.86); }}
+.aiips-stat-coral {{ background: #FDEDEA; color: #9E2E24; }}
+.aiips-stat-coral .aiips-lbl, .aiips-stat-coral .aiips-sub {{ color: #8F3A30; }}
+.aiips-lbl {{ font: 600 .68rem/1.2 var(--aiips-display); letter-spacing:.13em; text-transform:uppercase; color: var(--aiips-muted); }}
+.aiips-sub {{ font-size:.76rem; line-height:1.4; color: var(--aiips-muted); }}
+.aiips-mix {{ display:grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap:.8rem; }}
+.aiips-mix-item {{ display:flex; gap:.65rem; align-items:center; min-width:0; }}
+.aiips-mix-item > div {{ display:flex; flex-direction:column; gap:.35rem; min-width:0; }}
+.aiips-mix-item .aiips-ring {{ transition: transform .2s ease; }}
+.aiips-mix-item:hover .aiips-ring {{ transform: scale(1.08); }}
+/* Below this width ring + label no longer fit a third of the row: tighten instead of touching. */
+.aiips-stat-mixcell {{ container-type: inline-size; }}
+@container (max-width: 470px) {{
+  .aiips-mix {{ gap: .5rem; }}
+  .aiips-mix-item {{ gap: .45rem; }}
+  .aiips-mix-item .aiips-ring {{ width: 34px !important; height: 34px !important; }}
+}}
+@container (max-width: 330px) {{ .aiips-mix {{ grid-template-columns: 1fr; gap: .9rem; }} }}
+.aiips-pct {{ font-size:.76rem; color: var(--aiips-muted); margin-left:.3rem; font-variant-numeric: tabular-nums; }}
+
+[class*="st-key-ov_panel_"], [class*="st-key-ta_panel_"] {{ background:#FFFFFF; border:1px solid #E9E6DF; border-radius: 20px;
+  padding: 1.2rem 1.4rem 1rem; box-shadow: 0 1px 0 rgba(20,26,58,.03); }}
+
+.aiips-legend {{ display:flex; flex-wrap:wrap; gap:.35rem 1.1rem; font-size:.78rem; color: var(--aiips-muted); margin:.55rem 0 0; }}
+.aiips-legend i {{ display:inline-block; width:10px; height:10px; border-radius:3px; background: var(--c);
+  margin-right:.4rem; vertical-align:-1px; }}
+.aiips-legend b {{ font-weight:600; color: var(--aiips-ink); }}
+
+@media (max-width: 1100px) {{
+  .aiips-stat-mixcell {{ grid-column: span 2; order: 3; border-left: 0 !important; border-top: 1px solid var(--aiips-rule); }}
+}}
+@media (max-width: 640px) {{
+  .st-key-ov_hero, .st-key-ta_hero {{ border-radius: 18px; }}
+  .aiips-stat + .aiips-stat {{ border-left: 0; border-top: 1px solid var(--aiips-rule); }}
+  .aiips-stat-mixcell {{ grid-column: auto; order: 0; }}
+}}
 
 @media (prefers-reduced-motion: reduce) {{
   .aiips-strip, .aiips-rise, .aiips-grow, .aiips-pop, .aiips-sweep, .aiips-cell {{ animation: none !important; }}

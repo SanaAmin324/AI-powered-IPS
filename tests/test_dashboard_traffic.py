@@ -19,6 +19,8 @@ from sklearn.pipeline import Pipeline
 from streamlit.testing.v1 import AppTest
 
 from dashboard import services as sv
+from dashboard import ui
+from dashboard.pages import traffic_analysis as ta
 from src.ml.prediction_engine import DEFAULT_MODEL_PATH, sha256_of_file
 from src.security.ips_simulator import Enforcement
 
@@ -69,8 +71,25 @@ class TrafficPageTestCase(unittest.TestCase):
     def assertNoExceptions(self):
         self.assertEqual(len(self.app.exception), 0, [e.value for e in self.app.exception])
 
+    def markup(self):
+        return " ".join(element.value for element in self.app.html)
+
     def metrics(self):
-        return {m.label: m.value for m in self.app.metric}
+        """Every figure of the page: {label: exact value} (dashboard/ui.py numerals)."""
+        return {html.unescape(label): html.unescape(value) for label, value in
+                re.findall(r'data-stat-label="([^"]*)" data-stat-value="([^"]*)"', self.markup())}
+
+    def notices(self, *kinds):
+        """Text of the designed notices of these kinds, and of empty states for kind "empty"."""
+        found = []
+        for kind in kinds:
+            pattern = (r'<div class="aiips-empty".*?</div></div>' if kind == "empty" else
+                       rf'<div class="aiips-notice[^>]*data-notice="{kind}">.*?</div></div>')
+            found += re.findall(pattern, self.markup(), flags=re.S)
+        return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", " ".join(found))))
+
+    def stages(self):
+        return dict(re.findall(r'data-stage="(\w+)" data-state="(\w+)"', self.markup()))
 
     @property
     def batches(self):
@@ -85,14 +104,20 @@ class TestUploadAndValidation(TrafficPageTestCase):
     def test_page_without_an_upload(self):
         self.assertNoExceptions()
         self.assertEqual(self.app.title[0].value, "Traffic Analysis")
-        self.assertIn("Upload a CSV file to begin", self.texts("info"))
+        self.assertIn("Upload a CSV file to begin", self.notices("empty"))
         self.assertEqual(len(self.app.button), 0)
         self.assertEqual(self.batches, [])
-        self.assertIn("Academic simulation", self.texts("warning"))
+        self.assertIn("Academic simulation", self.notices("simulation"))
+        self.assertIn("uncalibrated", self.notices("simulation"))
+        self.assertEqual(self.stages(), {"Upload": "current", "Validate": "todo", "Process": "todo",
+                                         "Inspect": "todo"})
+        self.assertEqual(self.metrics(), {})                       # no figures before a batch exists
 
     def test_valid_upload_is_validated_but_not_processed(self):
         self.upload(csv_bytes(FEATURES))
-        self.assertIn("Valid: **50 records**", self.texts("success"))
+        self.assertIn("Valid: 50 records with the 77 model features", self.notices("success"))
+        self.assertEqual(self.stages(), {"Upload": "done", "Validate": "done", "Process": "current",
+                                         "Inspect": "todo"})
         self.assertEqual([b.label for b in self.app.button], ["Process batch"])
         self.assertEqual(self.batches, [])                         # nothing before the click
         self.app.run()
@@ -109,6 +134,8 @@ class TestUploadAndValidation(TrafficPageTestCase):
     def test_invalid_csv_is_reported_without_crashing(self):
         self.upload(csv_bytes(FEATURES.drop(columns=["Destination Port"])))
         self.assertIn("missing model feature", self.texts("error"))
+        self.assertEqual(self.stages(), {"Upload": "done", "Validate": "failed", "Process": "todo",
+                                         "Inspect": "todo"})
         self.assertEqual(len(self.app.button), 0)
         self.upload(b"")
         self.assertIn("empty", self.texts("error"))
@@ -117,7 +144,7 @@ class TestUploadAndValidation(TrafficPageTestCase):
     def test_csv_source_ips_take_priority(self):
         self.upload(csv_bytes(FEATURES.assign(source_ip=["203.0.113.40"] * 50)))
         self.assertEqual(len(self.app.radio), 0)                    # no override offered
-        self.assertIn("take priority", self.texts("info"))
+        self.assertIn("take priority", self.notices("info"))
         self.click_process()
         batch = self.batches[0]
         self.assertEqual(batch.prepared.ip_mode, sv.IP_MODE_CSV)
@@ -128,7 +155,11 @@ class TestUploadAndValidation(TrafficPageTestCase):
         frame.insert(len(frame.columns), "Fwd Header Length", FEATURES["Fwd Header Length"],
                      allow_duplicates=True)
         self.upload(csv_bytes(frame))
-        self.assertIn("reduced to one copy", self.texts("info"))
+        self.assertIn("reduced to one copy", self.notices("info"))
+
+    def test_uploaded_column_names_cannot_inject_markup(self):
+        self.upload(csv_bytes(FEATURES.assign(**{"<img src=x onerror=alert(1)>": 1})))
+        self.assertNotIn("<img", self.markup())
 
 
 class TestProcessing(TrafficPageTestCase):
@@ -162,7 +193,28 @@ class TestProcessing(TrafficPageTestCase):
         self.assertEqual(values["Without a valid source IP"], "0")
         # policy and final actions really differ here (existing rule overrides ALLOW)
         self.assertNotEqual(values["Policy ALLOW"], values["Final ALLOW"])
-        self.assertIn("SYNTHETIC", self.texts("warning"))
+        self.assertEqual(values["Final differs from policy"], str(expected["policy_differs_from_final"]))
+        self.assertEqual(len(values), 11)                           # all 11 figures of the old page
+        self.assertIn("SYNTHETIC", self.notices("caution"))
+        self.assertEqual(self.stages(), {"Upload": "done", "Validate": "done", "Process": "done",
+                                         "Inspect": "current"})
+
+    def test_demo_file_gives_the_documented_result(self):
+        self.upload((ROOT / "demo_assets" / "dashboard_demo.csv").read_bytes(), name="dashboard_demo.csv")
+        self.choose_mode("unique")
+        self.click_process()
+        values = self.metrics()
+        self.assertEqual([values[k] for k in ("Records processed", "Final ALLOW", "Final BLOCK", "Final REVIEW")],
+                         ["50", "8", "35", "7"])
+
+    def test_tracker_follows_the_uploaded_file_not_the_last_batch(self):
+        self.upload(csv_bytes(FEATURES))
+        self.choose_mode("unique")
+        self.click_process()
+        self.assertEqual(self.stages()["Inspect"], "current")
+        self.upload(csv_bytes(FEATURES.head(10)), name="other.csv")
+        self.assertEqual((self.stages()["Process"], self.stages()["Inspect"]), ("current", "todo"))
+        self.assertEqual(self.metrics()["Records processed"], "50")     # the last batch stays visible
 
     def test_unique_mode(self):
         self.upload(csv_bytes(FEATURES))
@@ -213,7 +265,7 @@ class TestProcessing(TrafficPageTestCase):
         self.upload(csv_bytes(FEATURES))
         self.choose_mode("single")
         self.click_process()
-        self.assertIn("has been processed 1 time(s)", self.texts("info"))
+        self.assertIn("has been processed 1 time(s)", self.notices("info"))
         self.click_process()                                        # same file again: new run
         self.assertIs(self.app.session_state["ips"], ips)
         self.assertEqual(len(self.batches), 2)
@@ -226,12 +278,12 @@ class TestProcessing(TrafficPageTestCase):
         self.upload(csv_bytes(FEATURES))
         self.choose_mode("unique")
         self.click_process()
-        self.assertNotIn("Supplied label vs. predicted class", " ".join(m.value for m in self.app.markdown))
+        self.assertNotIn("Supplied label vs. predicted class", self.markup())
         self.upload(csv_bytes(FEATURES.assign(Label=LABELS)), name="labelled.csv")
         self.choose_mode("unique")
         self.click_process()
-        markdown = " ".join(m.value for m in self.app.markdown)
-        self.assertIn("Supplied label vs. predicted class", markdown)
+        self.assertIn("Supplied label vs. predicted class", self.markup())
+        self.assertIn("comparable records match", self.markup())
         self.assertIn("Only meaningful if the supplied labels are trustworthy", self.texts("caption"))
         self.assertIn("Label (supplied)", self.app.dataframe[0].value.columns)
 
@@ -251,8 +303,25 @@ class TestProcessing(TrafficPageTestCase):
         self.upload(csv_bytes(FEATURES))
         self.choose_mode("unique")
         self.click_process()
-        charts = [e for e in self.app.main if getattr(e, "type", None) == "vega_lite_chart"]
-        self.assertEqual(len(charts), 2)
+        run_id = self.batches[0].run_id
+        charts = [e.key for e in self.app.main if getattr(e, "type", None) == "echarts_chart"]
+        self.assertEqual(charts, [f"traffic_flow_{run_id}_still", f"traffic_actions_{run_id}_still"])
+
+    def test_action_chart_shows_the_summary_counts(self):
+        self.upload(csv_bytes(FEATURES))
+        self.choose_mode("single")
+        self.click_process()
+        summary = sv.batch_summary(self.batches[0])
+        spec = ta.action_spec(sv.action_comparison_frame(self.batches[0]))
+        self.assertEqual(spec["xAxis"]["data"], list(sv.ACTION_NAMES))
+        for series, name, key in zip(spec["series"], ("Policy", "Final"), ("policy_actions", "final_actions")):
+            self.assertEqual(series["name"], name)
+            self.assertEqual([d["value"] for d in series["data"]], [summary[key][a] for a in sv.ACTION_NAMES])
+        self.assertEqual({d["itemStyle"]["color"] for d in spec["series"][0]["data"]}, {ui.COBALT})
+        self.assertEqual([d["itemStyle"]["color"] for d in spec["series"][1]["data"]],
+                         [ui.DECISIONS[a]["color"] for a in sv.ACTION_NAMES])
+        self.assertFalse(spec["animation"])                         # reduced motion is the default
+        self.assertTrue(ta.action_spec(sv.action_comparison_frame(self.batches[0]), reduced=False)["animation"])
 
     def test_no_logging_and_no_model_fitting(self):
         before = sha256_of_file(DEFAULT_MODEL_PATH)
@@ -346,7 +415,7 @@ class TestEventLoggingControl(TrafficPageTestCase):
         for _ in range(3):                                              # reruns after logging
             self.app.run()
         self.assertTrue(self.log_button().disabled)
-        self.assertIn(f"This batch is logged (batch ID `{batch_id}`)", self.texts("info"))
+        self.assertIn(f"This batch is logged (batch ID {batch_id})", self.notices("success"))
         with self.assertRaisesRegex(AppTestError, "disabled"):
             self.log_button().click()
         self.assertEqual(self.log_calls.call_count, 1)
