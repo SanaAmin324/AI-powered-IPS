@@ -21,6 +21,7 @@ from streamlit.testing.v1 import AppTest
 
 from dashboard import services as sv
 from dashboard import ui
+from dashboard.pages import event_logs as ev
 from dashboard.pages import ip_blocklist as bl
 from dashboard.pages import overview as ov
 from dashboard.pages import threat_assessment as th
@@ -193,21 +194,21 @@ class TestMotionAndSanitiser(unittest.TestCase):
         for name in ui.ANIMATED_CLASSES:
             self.assertIn(f".{name}", block)
         self.assertIn("animation: none !important", block)
-        for css in (ui.BASE_CSS, ov.PAGE_CSS, ta.PAGE_CSS, th.PAGE_CSS, bl.PAGE_CSS):
+        for css in (ui.BASE_CSS, ov.PAGE_CSS, ta.PAGE_CSS, th.PAGE_CSS, bl.PAGE_CSS, ev.PAGE_CSS):
             for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
                 if re.search(r"(^|;)\s*animation\s*:", body) and "none" not in body:
                     self.assertTrue(any(f".{n}" in selector for n in ui.ANIMATED_CLASSES),
                                     f"animated rule not covered by reduced motion: {selector.strip()}")
 
     def test_no_continuous_motion(self):
-        for css in (ui.BASE_CSS, ov.PAGE_CSS, ta.PAGE_CSS, th.PAGE_CSS, bl.PAGE_CSS):
+        for css in (ui.BASE_CSS, ov.PAGE_CSS, ta.PAGE_CSS, th.PAGE_CSS, bl.PAGE_CSS, ev.PAGE_CSS):
             self.assertNotIn("infinite", css)
             self.assertNotIn("animation-iteration-count", css)
 
     def test_injected_css_survives_the_html_sanitiser(self):
         """st.html drops a <style> element whose text contains "<"; inline <svg> is removed too."""
         for css in (ui.BASE_CSS.replace("<style>", "").replace("</style>", ""), ov.PAGE_CSS, ta.PAGE_CSS,
-                    th.PAGE_CSS, bl.PAGE_CSS):
+                    th.PAGE_CSS, bl.PAGE_CSS, ev.PAGE_CSS):
             self.assertNotIn("<", css)
             self.assertNotIn("\x03", css)                    # a mangled \3C escape
         self.assertIn("'\\3C number\\3E'", ui.BASE_CSS)
@@ -429,7 +430,8 @@ class TestOtherBuilders(unittest.TestCase):
                    "blocked_ips": 1, "events_logged": 5}
         for markup in (ui.BASE_CSS, ov.PAGE_CSS, ta.PAGE_CSS, ta.stage_tracker(ta.stage_states(True, True, False)),
                        ta.file_limits(77), th.PAGE_CSS, th.count_bars({"DATA_QUALITY": 2}, ui.COBALT, "Reasons"),
-                       bl.PAGE_CSS, ov.vitals(summary), ov.stage_rail(summary, 3, PolicyConfig()),
+                       bl.PAGE_CSS, ev.PAGE_CSS, ev.count_bars({"NEW_BLOCK": 2}, "Events"),
+                       ov.vitals(summary), ov.stage_rail(summary, 3, PolicyConfig()),
                        ov.fingerprint(True, sv.metadata_summary()), ov.decision_key(),
                        ov.family_legend([("BENIGN", "ALLOW", 1)]),
                        ov.ledger({"total_events": 1, "distinct_source_ips": 1, "events_without_valid_source_ip": 0})):

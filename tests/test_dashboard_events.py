@@ -7,6 +7,8 @@ SHA-256 is compared before and after - the page must be strictly read-only.
 """
 
 import hashlib
+import html
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -21,6 +23,7 @@ from sklearn.pipeline import Pipeline
 from streamlit.testing.v1 import AppTest
 
 from dashboard import services as sv
+from dashboard.pages import event_logs as ev
 from src.database.event_store import SQLiteEventStore
 from src.ml.prediction_engine import DEFAULT_MODEL_PATH, PredictionEngine, sha256_of_file
 from src.security.ips_simulator import Enforcement, SimulatedIPS
@@ -102,8 +105,34 @@ class EventsPageTestCase(unittest.TestCase):
         self.refuse.assert_not_called()
         self.assertEqual(len(self.app.exception), 0, [e.value for e in self.app.exception])
 
+    def markup(self):
+        return " ".join(element.value for element in self.app.html)
+
     def metrics(self):
-        return {m.label: m.value for m in self.app.metric}
+        """Every figure of the page: {label: exact value} (dashboard/ui.py numerals)."""
+        return {html.unescape(label): html.unescape(value) for label, value in
+                re.findall(r'data-stat-label="([^"]*)" data-stat-value="([^"]*)"', self.markup())}
+
+    @staticmethod
+    def plain(markup):
+        return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", markup))).strip()
+
+    def page_text(self):
+        """Visible text of the designed components."""
+        return self.plain(re.sub(r"<style>.*?</style>", "", self.markup(), flags=re.S))
+
+    def empty_states(self):
+        return " ".join(html.unescape(m) for m in re.findall(r'data-message="([^"]*)"', self.markup()))
+
+    def fields(self):
+        """{field name: text} of the inspected event."""
+        return {html.unescape(name): self.plain(value) for name, value in
+                re.findall(r'data-field="([^"]*)"><dt>.*?</dt><dd>(.*?)</dd>', self.markup(), flags=re.S)}
+
+    def bars(self, label):
+        """{name: count} of one labelled bar list."""
+        block = self.markup().split(f'aria-label="{label}">', 1)[1].split('role="list"')[0]
+        return {html.unescape(n): int(c) for n, c in re.findall(r'data-bar="([^"]*)" data-count="(\d+)"', block)}
 
     def text(self, kind):
         return " ".join(element.value for element in getattr(self.app, kind))
@@ -124,8 +153,8 @@ class TestDatabaseStates(EventsPageTestCase):
     def test_missing_database(self):
         missing = Path(self.tmp.name) / "missing.db"
         self.start(missing)
-        self.assertIn("No event database exists yet", self.text("info"))
-        self.assertIn("does not create it", self.text("info"))
+        self.assertIn("No event database exists yet", self.empty_states())
+        self.assertIn("does not create it", self.page_text())
         self.assertFalse(missing.exists())
         self.assertEqual(len(self.app.selectbox), 0)               # no search on a missing database
 
@@ -134,7 +163,9 @@ class TestDatabaseStates(EventsPageTestCase):
         SQLiteEventStore(empty).close()
         self.start(empty)
         self.assertEqual(self.metrics()["Logged events (all time)"], "0")
-        self.assertIn("contains no events yet", self.text("info"))
+        self.assertIn("contains no events yet", self.empty_states())
+        self.assertEqual(set(self.metrics().values()), {"0"})
+        self.assertEqual(len(self.app.selectbox), 0)
         self.assertEqual(len(self.app.dataframe), 0)
 
     def test_corrupt_and_incompatible_databases(self):
@@ -160,6 +191,19 @@ class TestDatabaseStates(EventsPageTestCase):
         self.assertNotIn("disk I/O", self.text("error"))                     # raw message not shown
         self.assertNotIn("secret", self.text("error"))
 
+    def test_failures_after_the_count_are_reported_and_the_rest_still_shows(self):
+        from src.database.event_store import EventStoreError
+        for service, message in (("event_page", "The search failed"),
+                                 ("filtered_breakdown", "Statistics could not be calculated"),
+                                 ("activity_over_time", "Activity could not be read")):
+            with self.subTest(service=service), \
+                    mock.patch(f"dashboard.services.{service}", side_effect=EventStoreError(r"C:\secret\events.db")):
+                self.start()
+                self.assertIn(f"{message}: the event database could not be used", self.text("error"))
+                self.assertNotIn("secret", self.text("error") + self.markup())
+                self.assertEqual(self.metrics()["Logged events (all time)"], "150")
+                self.assertIn("Events are not logged automatically", self.page_text())
+
 
 class TestOverviewAndCharts(EventsPageTestCase):
 
@@ -168,6 +212,7 @@ class TestOverviewAndCharts(EventsPageTestCase):
         with SQLiteEventStore(self.db) as store:
             stats = store.statistics()
         values = self.metrics()
+        self.assertEqual(len(values), 9)
         self.assertEqual(values["Logged events (all time)"], str(stats["total_events"]))
         self.assertEqual(values["Distinct source IPs"], str(stats["distinct_source_ips"]))
         self.assertEqual(values["Events without a valid IP"], "50")
@@ -180,9 +225,26 @@ class TestOverviewAndCharts(EventsPageTestCase):
 
     def test_charts_global_and_filtered(self):
         self.start()
-        charts = [e for e in self.app.main if getattr(e, "type", None) == "vega_lite_chart"]
-        self.assertEqual(len(charts), 4)            # 2 global + 2 for the current search
-        self.assertIn("Statistics for the current search", self.text("markdown"))
+        charts = [e.key for e in self.app.main if getattr(e, "type", None) == "echarts_chart"]
+        self.assertEqual(charts, ["event_logs_activity_still", "event_logs_actions_still"])
+        self.assertEqual(self.page_text().count("Current search only"), 2)
+        with SQLiteEventStore(self.db) as store:
+            stats = store.statistics()
+        top = sorted(((k, v) for k, v in stats["by_predicted_class"].items() if v), key=lambda i: (-i[1], i[0]))[:8]
+        classes = self.bars("Events per predicted class, all events")
+        self.assertEqual(list(classes.items()), top)
+        self.assertEqual(self.bars("Events per enforcement result, current search"),
+                         {k: v for k, v in stats["by_enforcement"].items() if v})
+        self.rerun(self.app.selectbox(key="ev_final_action").set_value("REVIEW"))
+        self.assertEqual(self.bars("Events per predicted class, all events"), classes)            # unfiltered
+        self.assertEqual(sum(self.bars("Events per enforcement result, current search").values()),
+                         self.store_count(final_action="REVIEW"))
+
+    def test_charts_follow_the_motion_preference(self):
+        for preference, suffix in ((False, "motion"), (True, "still")):
+            self.start(aiips_reduced_motion=preference)
+            keys = [e.key for e in self.app.main if getattr(e, "type", None) == "echarts_chart"]
+            self.assertEqual(keys, [f"event_logs_activity_{suffix}", f"event_logs_actions_{suffix}"])
 
     def test_filtered_breakdown_uses_only_counts(self):
         with mock.patch.object(SQLiteEventStore, "query_events") as rows:
@@ -235,7 +297,8 @@ class TestSearch(EventsPageTestCase):
         self.rerun(self.app.text_input(key="ev_ip").input("not-an-ip"))
         self.assertIn("Invalid filter", self.text("error"))
         self.rerun(self.app.text_input(key="ev_ip").input("203.0.113.250"))
-        self.assertIn("No logged events match", self.text("info"))
+        self.assertIn("No logged events match", self.empty_states())
+        self.assertEqual(self.fields(), {})
 
     def test_date_range_filters(self):
         self.start()
@@ -283,6 +346,19 @@ class TestSearch(EventsPageTestCase):
         self.assertEqual(self.app.session_state["ev_final_action"], "All")
         self.assertIn("no record ID filter", self.text("caption"))
 
+    def test_clear_filters_also_clears_the_date_range_but_keeps_the_view(self):
+        self.start()
+        self.rerun(self.app.selectbox(key="ev_page_size").set_value(50))
+        self.rerun(self.app.selectbox(key="ev_order").set_value("Oldest first"))
+        self.rerun(self.app.checkbox(key="ev_use_dates").check())
+        self.rerun(self.app.date_input(key="ev_from").set_value(date(2026, 1, 2)))
+        self.rerun(self.app.date_input(key="ev_to").set_value(date(2026, 1, 2)))
+        self.assertIn("**50 matching", self.matching())
+        self.rerun(self.app.button(key="ev_clear").click())
+        self.assertEqual(self.matching(), "**150 matching event(s)** - page 1 of 3")
+        self.assertEqual(len(self.app.date_input), 0)
+        self.assertEqual(self.events_table()["Event ID"].tolist()[0], 1)
+
 
 class TestEventDetails(EventsPageTestCase):
 
@@ -294,13 +370,52 @@ class TestEventDetails(EventsPageTestCase):
         self.start()
         stored = self.event()
         self.rerun(self.app.selectbox(key="ev_detail").set_value(stored["event_id"]))
-        markdown = self.text("markdown")
-        for snippet in (f"Event ID: **{stored['event_id']}**", f"Batch ID: `{stored['batch_id']}`",
-                        f"Logged at: {stored['logged_at']} (UTC)", f"Policy action: **{stored['policy_action']}**",
-                        f"Policy reason: `{stored['policy_primary_reason']}`",
-                        f"Final action: **{stored['final_action']}**", f"Enforcement: `{stored['enforcement']}`"):
-            self.assertIn(snippet, markdown)
-        self.assertIn(stored["policy_explanation"], self.text("info"))
+        shown = self.fields()
+        for name, value in {"Event ID": str(stored["event_id"]), "Batch ID": stored["batch_id"],
+                            "Logged at": f"{stored['logged_at']} (UTC)",
+                            "Policy reason": stored["policy_primary_reason"],
+                            "Final action": stored["final_action"], "Enforcement": stored["enforcement"]}.items():
+            self.assertEqual(shown[name], value, name)
+        self.assertTrue(shown["Policy action"].startswith(stored["policy_action"]))
+        self.assertIn(self.plain(html.escape(stored["policy_explanation"])), self.page_text())
+
+    def test_every_stored_field_of_a_blocked_event_is_shown(self):
+        self.start()
+        self.rerun(self.app.selectbox(key="ev_enforcement").set_value(Enforcement.NEW_BLOCK))
+        stored = self.event(enforcement=Enforcement.NEW_BLOCK)
+        self.rerun(self.app.selectbox(key="ev_detail").set_value(stored["event_id"]))
+        self.assertEqual(self.fields(), {
+            "Event ID": str(stored["event_id"]), "Batch ID": stored["batch_id"],
+            "Position in batch": str(stored["position"]), "Logged at": f"{stored['logged_at']} (UTC)",
+            "Record ID": "-" if stored["record_id"] is None else str(stored["record_id"]), "Simulated": "yes",
+            "Predicted class": stored["predicted_class"], "Binary label": stored["binary_label"],
+            "Malicious score": f"{stored['malicious_score']:.3f}",
+            "Predicted-class score": f"{stored['predicted_class_score']:.3f}",
+            "Imputed features": str(stored["imputed_feature_count"]),
+            "Policy action": "BLOCK" + (f" (priority {stored['policy_priority']})" if stored["policy_priority"] else ""),
+            "Policy reason": stored["policy_primary_reason"],
+            "Warning flags": " ".join(stored["policy_warning_flags"]) or "none",
+            "Policy version": stored["policy_version"], "Final action": "BLOCK", "Enforcement": "NEW_BLOCK",
+            "Source IP": sv.label_ip(stored["source_ip"]), "IP version": f"IPv{stored['source_ip_version']}",
+            "Policy wanted a block": "yes", "Block triggers (at logging)": str(stored["block_trigger_count"]),
+            "Records dropped (at logging)": str(stored["block_dropped_count"]),
+            "Blocked at": stored["block_blocked_at"], "Block expires": "never (until unblocked)"})
+
+    def test_missing_ip_is_labelled_on_a_page_that_also_has_valid_ips(self):
+        """pandas turns None into NaN in a mixed column; the table must never show "nan"."""
+        self.start()
+        self.rerun(self.app.selectbox(key="ev_page_size").set_value(100))            # 50 without + 50 with an IP
+        shown = self.events_table()["Source IP"]
+        self.assertEqual((shown == "missing (no valid source IP)").sum(), 50)
+        self.assertEqual(shown.str.contains("documentation / synthetic").sum(), 50)
+
+    def test_review_priority_is_shown(self):
+        self.start()
+        self.rerun(self.app.selectbox(key="ev_policy_action").set_value("REVIEW"))
+        stored = self.event(policy_action="REVIEW")
+        self.assertIsNotNone(stored["policy_priority"])
+        self.rerun(self.app.selectbox(key="ev_detail").set_value(stored["event_id"]))
+        self.assertIn(f"priority {stored['policy_priority']}", self.fields()["Policy action"])
 
     def test_policy_vs_final_and_documentation_ip(self):
         self.start()
@@ -308,14 +423,14 @@ class TestEventDetails(EventsPageTestCase):
         self.rerun(self.app.selectbox(key="ev_policy_action").set_value("ALLOW"))
         stored = self.event(final_action="BLOCK", policy_action="ALLOW")
         self.rerun(self.app.selectbox(key="ev_detail").set_value(stored["event_id"]))
-        markdown = self.text("markdown")
-        self.assertIn("Policy action: **ALLOW**", markdown)
-        self.assertIn("Final action: **BLOCK**", markdown)
-        self.assertIn("Source IP: **192.0.2.10 (documentation / synthetic)**", markdown)
-        self.assertIn(f"Block triggers (at logging): {stored['block_trigger_count']}", markdown)
+        shown = self.fields()
+        self.assertEqual(shown["Policy action"], "ALLOW")
+        self.assertEqual(shown["Final action"], "BLOCK")
+        self.assertEqual(shown["Source IP"], "192.0.2.10 (documentation / synthetic)")
+        self.assertEqual(shown["Block triggers (at logging)"], str(stored["block_trigger_count"]))
         captions = self.text("caption")
         self.assertIn("does not record whether an IP came from the CSV or a synthetic mode", captions)
-        self.assertIn("**Policy action** = the Day 8 decision", captions)
+        self.assertIn("**Policy action** = the policy's decision", captions)
         self.assertTrue(self.events_table()["Source IP"].str.contains("documentation / synthetic").all())
 
     def test_missing_source_ip(self):
@@ -324,9 +439,9 @@ class TestEventDetails(EventsPageTestCase):
         stored = self.event(enforcement=Enforcement.NO_VALID_SOURCE_IP)
         self.assertEqual(set(self.events_table()["Source IP"]), {"missing (no valid source IP)"})
         self.rerun(self.app.selectbox(key="ev_detail").set_value(stored["event_id"]))
-        markdown = self.text("markdown")
-        self.assertIn("Source IP: **missing (no valid source IP)**", markdown)
-        self.assertIn("IP error:", markdown)
+        self.assertEqual(self.fields()["Source IP"], "missing (no valid source IP)")
+        self.assertEqual(self.fields()["IP error"], "no source IP was supplied")
+        self.assertNotIn("IP version", self.fields())
 
 
 class TestLoggingWorkflow(EventsPageTestCase):
@@ -336,7 +451,7 @@ class TestLoggingWorkflow(EventsPageTestCase):
         tracker.logged[self.single.run_id] = "batch-123"
         self.start(processed_batches=[self.single, self.no_ip], log_tracker=tracker)
         self.assertEqual(self.store_count(), 150)                   # nothing written on page load
-        self.assertIn("Events are **not** logged automatically", self.text("info"))
+        self.assertIn("Events are not logged automatically", self.page_text())
         status = next(d.value for d in self.app.dataframe if "logged" in d.value.columns)
         self.assertEqual(status["logged"].tolist(), [True, False])
         self.assertEqual(status["event_batch_id"].tolist()[0], "batch-123")
@@ -370,7 +485,28 @@ class TestSafeMessages(EventsPageTestCase):
     """Stage 13.3: no raw exception text, database paths or stored submitted values."""
 
     def all_text(self):
-        return " ".join(self.text(kind) for kind in ("error", "info", "markdown", "caption", "warning"))
+        return " ".join([self.markup(), self.page_text(),
+                         *(self.text(kind) for kind in ("error", "info", "markdown", "caption", "warning"))])
+
+    def test_stored_record_ids_are_shown_as_plain_text(self):
+        db = Path(self.tmp.name) / "markup-events.db"
+        record_id = "r1` ![px](http://example.invalid/a.png) ` <img src=x onerror=alert(1)>"
+        frame = sv.validate_csv(CSV, self.engine.feature_columns).features.iloc[:1]
+        with SQLiteEventStore(db) as store:
+            store.log_outcomes(SimulatedIPS(self.engine).process(frame, ["192.0.2.1"], [record_id]))
+        self.start(db_path=db)
+        self.assertEqual(self.fields()["Record ID"], record_id)
+        self.assertIn(html.escape(record_id), self.markup())                # shown, escaped
+        self.assertNotIn("<img", self.markup())
+        for kind in ("markdown", "caption", "info", "error", "warning"):    # never interpreted as Markdown
+            self.assertNotIn("example.invalid", self.text(kind))
+
+    def test_simulation_and_read_only_wording(self):
+        self.start()
+        self.assertIn("not a production SIEM or firewall. No real traffic is blocked.", self.page_text())
+        self.assertIn("Read-only SQLite history", self.page_text())
+        shown = self.all_text()
+        self.assertIsNone(re.search(r"\bDay \d", shown))
 
     def test_corrupt_database_error_shows_no_path_or_sqlite_text(self):
         corrupt = Path(self.tmp.name) / "SECRET-FOLDER-corrupt.db"
@@ -404,7 +540,7 @@ class TestSafeMessages(EventsPageTestCase):
     def test_database_location_text_has_no_absolute_path(self):
         missing = Path(self.tmp.name) / "SECRET-FOLDER" / "absent.db"
         self.start(db_path=missing)
-        self.assertIn("No event database exists yet (a custom event database location", self.text("info"))
+        self.assertIn("No event database exists yet (a custom event database location", self.empty_states())
         self.assertNotIn("SECRET-FOLDER", self.all_text())
         self.start()                                                          # existing database
         self.assertIn("Database: a custom event database location", self.text("caption"))
@@ -432,8 +568,9 @@ class TestSafeMessages(EventsPageTestCase):
         shown = self.all_text()
         self.assertIn("Input error: Column 'Flow Duration' contains non-numeric values (the values are not shown)",
                       self.text("error"))
-        self.assertIn(sv.INVALID_INPUT_EXPLANATION, self.text("info"))
-        self.assertIn("IP error: not a valid IPv4 or IPv6 address", self.text("markdown"))
+        self.assertIn(self.plain(sv.INVALID_INPUT_EXPLANATION), self.page_text())
+        self.assertIn("not a valid IPv4 or IPv6 address", self.fields()["IP error"])
+        self.assertEqual(self.fields()["Predicted class"], ev.NO_CLASS)
         self.assertNotIn("SECRET", shown)
 
 

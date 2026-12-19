@@ -484,7 +484,8 @@ class TestEventLoggingControl(TrafficPageTestCase):
             events.session_state[key] = self.app.session_state[key]
         events.run()
         self.assertEqual(len(events.exception), 0)
-        self.assertEqual({m.label: m.value for m in events.metric}["Logged events (all time)"], "50")
+        self.assertIn('data-stat-label="Logged events (all time)" data-stat-value="50"',
+                      " ".join(element.value for element in events.html))
         status = next(d.value for d in events.dataframe if "logged" in d.value.columns)
         self.assertEqual(status["logged"].tolist(), [True])
         self.assertEqual(self.log_calls.call_count, 1)                  # the Event Logs page logged nothing
