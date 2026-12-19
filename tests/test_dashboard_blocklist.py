@@ -6,9 +6,12 @@ OS/network entry points are patched to fail.
 """
 
 import hashlib
+import html
+import re
 import socket
 import subprocess
 import tempfile
+import types
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -21,6 +24,7 @@ from sklearn.pipeline import Pipeline
 from streamlit.testing.v1 import AppTest
 
 from dashboard import services as sv
+from dashboard.pages import ip_blocklist as bl
 from src.ml.prediction_engine import DEFAULT_MODEL_PATH, PredictionEngine, sha256_of_file
 from src.security.ip_blocklist import BlocklistConfig
 from src.security.ips_simulator import Enforcement, SimulatedIPS
@@ -41,6 +45,11 @@ def blocklist_page():
     from dashboard.app import get_engine, init_session_state
     from dashboard.pages import ip_blocklist
     init_session_state(get_engine())
+    ip_blocklist.render()
+
+
+def blocklist_page_without_ips():
+    from dashboard.pages import ip_blocklist
     ip_blocklist.render()
 
 
@@ -101,8 +110,29 @@ class BlocklistPageTestCase(unittest.TestCase):
         self.refuse.assert_not_called()
         self.assertEqual(len(self.app.exception), 0, [e.value for e in self.app.exception])
 
+    def markup(self):
+        return " ".join(element.value for element in self.app.html)
+
     def metrics(self):
-        return {m.label: m.value for m in self.app.metric}
+        """Every figure of the page: {label: exact value} (dashboard/ui.py numerals)."""
+        return {html.unescape(label): html.unescape(value) for label, value in
+                re.findall(r'data-stat-label="([^"]*)" data-stat-value="([^"]*)"', self.markup())}
+
+    @staticmethod
+    def plain(markup):
+        return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", markup))).strip()
+
+    def page_text(self):
+        """Visible text of the designed components."""
+        return self.plain(re.sub(r"<style>.*?</style>", "", self.markup(), flags=re.S))
+
+    def empty_states(self):
+        return " ".join(html.unescape(m) for m in re.findall(r'data-message="([^"]*)"', self.markup()))
+
+    def fields(self):
+        """{field name: text} of the inspected entry."""
+        return {html.unescape(name): self.plain(value) for name, value in
+                re.findall(r'data-field="([^"]*)"><dt>.*?</dt><dd>(.*?)</dd>', self.markup(), flags=re.S)}
 
     def text(self, kind):
         return " ".join(element.value for element in getattr(self.app, kind))
@@ -125,9 +155,10 @@ class TestRendering(BlocklistPageTestCase):
     def test_empty_blocklist(self):
         self.start_page()
         self.assertEqual(self.app.title[0].value, "IP Blocklist")
-        self.assertIn("Session-only **simulated** IP blocklist", self.text("caption"))
-        self.assertIn("No real network traffic is blocked", self.text("warning"))
-        self.assertIn("No IPs are currently blocked", self.text("info"))
+        self.assertIn("Session-only simulated IP blocklist", self.page_text())
+        self.assertIn("No real network traffic is blocked and no operating-system firewall is changed", self.page_text())
+        self.assertIn("No IPs are currently blocked", self.empty_states())
+        self.assertEqual(set(self.metrics().values()), {"0"})
         self.assertEqual(self.metrics()["Active blocked IPs"], "0")
         self.assertEqual(len(self.app.button), 0)
         self.assertIn("There is nothing to unblock.", self.text("caption"))
@@ -136,6 +167,7 @@ class TestRendering(BlocklistPageTestCase):
         self.populate()
         self.start_page()
         values = self.metrics()
+        self.assertEqual(len(values), 7)                                   # all 7 figures of the old page
         self.assertEqual(values["Active blocked IPs"], "3")
         self.assertEqual((values["IPv4 entries"], values["IPv6 entries"]), ("2", "1"))
         self.assertEqual(values["Block triggers (total)"], "4")
@@ -175,8 +207,33 @@ class TestFilteringAndDetails(BlocklistPageTestCase):
         self.assertEqual(len(self.table()), 1)
         self.assertIn("1 of 3 shown", self.text("markdown"))
         self.rerun(self.app.text_input(key="bl_search").input("10.0.0"))
-        self.assertIn("No blocklist entries match", self.text("info"))
+        self.assertIn("No blocklist entries match", self.empty_states())
+        self.assertIn("No entry to inspect.", self.text("caption"))
+        self.assertEqual(self.fields(), {})
         self.assertEqual(len(self.ips.blocklist), 3)                       # display only
+
+    def test_filters_combine(self):
+        self.rerun(self.app.selectbox(key="bl_version").set_value("IPv4"))
+        self.rerun(self.app.selectbox(key="bl_reason").set_value("ATTACK_HIGH_MALICIOUS_SCORE"))
+        self.assertEqual(self.table()["IP address"].tolist(), ["203.0.113.7 (documentation / synthetic)"])
+        self.rerun(self.app.text_input(key="bl_search").input("198.51"))
+        self.assertIn("0 of 3 shown", self.text("markdown"))
+
+    def test_filters_never_limit_or_change_what_can_be_unblocked(self):
+        self.rerun(self.app.selectbox(key="bl_unblock_ip").set_value("2001:db8::bad"))
+        self.rerun(self.app.text_input(key="bl_search").input("198.51"))
+        self.assertEqual(len(self.app.selectbox(key="bl_detail_ip").options), 1)
+        self.assertEqual(len(self.app.selectbox(key="bl_unblock_ip").options), 3)
+        self.assertEqual(self.app.selectbox(key="bl_unblock_ip").value, "2001:db8::bad")
+        self.rerun(self.app.checkbox(key="bl_confirm_2001:db8::bad").check())
+        self.rerun(self.app.button(key="bl_unblock_button").click())
+        self.assertEqual([e.ip for e in self.ips.blocklist.entries()], ["203.0.113.7", "198.51.100.20"])
+
+    def test_choosing_details_never_changes_the_address_to_unblock(self):
+        before = self.app.selectbox(key="bl_unblock_ip").value
+        self.rerun(self.app.selectbox(key="bl_detail_ip").set_value("198.51.100.20"))
+        self.assertEqual(self.fields()["IP address (normalised)"], "198.51.100.20")
+        self.assertEqual(self.app.selectbox(key="bl_unblock_ip").value, before)
 
     def test_version_filter(self):
         self.rerun(self.app.selectbox(key="bl_version").set_value("IPv6"))
@@ -190,20 +247,20 @@ class TestFilteringAndDetails(BlocklistPageTestCase):
 
     def test_lifetime_filter(self):
         self.rerun(self.app.selectbox(key="bl_lifetime").set_value("temporary"))
-        self.assertIn("No blocklist entries match", self.text("info"))
+        self.assertIn("No blocklist entries match", self.empty_states())
         self.rerun(self.app.selectbox(key="bl_lifetime").set_value("permanent"))
         self.assertEqual(len(self.table()), 3)
 
     def test_entry_details(self):
         self.rerun(self.app.selectbox(key="bl_detail_ip").set_value("203.0.113.7"))
-        markdown = self.text("markdown")
-        self.assertIn("IP address (normalised): **203.0.113.7**", markdown)
-        self.assertIn("Version: **IPv4**", markdown)
-        self.assertIn("Block reason (first trigger): `ATTACK_HIGH_MALICIOUS_SCORE`", markdown)
-        self.assertIn("First trigger class: **DoS Hulk**", markdown)
-        self.assertIn("Triggers: **2**", markdown)
-        self.assertIn("Records dropped by this rule: **1**", markdown)
-        self.assertIn("(ID `flow-3`)", markdown)
+        self.assertEqual(self.fields(), {
+            "IP address (normalised)": "203.0.113.7", "Version": "IPv4", "First blocked": "2026-01-01 12:00:00 UTC",
+            "Expires": "never (until unblocked)", "Lifetime": "permanent", "Active": "yes",
+            "Triggers": "2 (last 2026-01-01 12:00:00 UTC)",
+            "Records dropped by this rule": "1 (last 2026-01-01 12:00:00 UTC)",
+            "Block reason (first trigger)": "ATTACK_HIGH_MALICIOUS_SCORE", "First trigger class": "DoS Hulk",
+            "First trigger malicious score": "0.970 (uncalibrated)", "First trigger record": "#3 (ID flow-3)",
+            "Policy version": "v1"})
         captions = self.text("caption")
         self.assertIn("not necessarily distinct attacks", captions)
         self.assertIn("not proof that the address belongs to an attacker", captions)
@@ -224,7 +281,7 @@ class TestExpiry(BlocklistPageTestCase):
         self.clock.advance(60)                                              # exactly at expiry
         self.rerun()
         self.assertEqual(self.metrics()["Active blocked IPs"], "0")
-        self.assertIn("No IPs are currently blocked", self.text("info"))
+        self.assertIn("No IPs are currently blocked", self.empty_states())
         self.assertIn("Expired entries are removed automatically", self.text("markdown"))
 
 
@@ -248,6 +305,38 @@ class TestUnblock(BlocklistPageTestCase):
             button.click()                                                # the test cannot click it
         self.assertTrue(self.ips.blocklist.is_blocked("203.0.113.7"))
         self.assertEqual(self.text("success"), "")
+
+    def test_unconfirmed_request_is_refused(self):
+        """The callback checks the confirmation itself, not only the disabled button."""
+        with mock.patch.object(bl, "st") as fake, mock.patch.object(sv, "unblock_ip", self.refuse):
+            fake.session_state = types.SimpleNamespace(get=lambda key: False)
+            bl._do_unblock("203.0.113.7")
+        self.refuse.assert_not_called()
+        self.assertEqual(fake.session_state.bl_message, ("error", "Not unblocked: tick the confirmation box first."))
+        self.app.session_state["bl_message"] = fake.session_state.bl_message
+        self.rerun()
+        self.assertIn("tick the confirmation box first", self.text("error"))
+        self.assertEqual(len(self.ips.blocklist), 3)
+
+    def test_every_unblock_needs_a_new_confirmation(self):
+        self.select("203.0.113.7")
+        self.rerun(self.app.checkbox(key="bl_confirm_203.0.113.7").check())
+        self.rerun(self.app.button(key="bl_unblock_button").click())
+        self.assertTrue(self.app.button(key="bl_unblock_button").disabled)          # the next address
+        self.ips.blocklist.block("203.0.113.7", trigger=TRIGGER)                    # blocked again later
+        self.rerun()
+        self.select("203.0.113.7")
+        self.assertFalse(self.app.checkbox(key="bl_confirm_203.0.113.7").value)
+        self.assertTrue(self.app.button(key="bl_unblock_button").disabled)
+
+    def test_unblocking_the_last_entry_shows_the_result_and_the_empty_state(self):
+        for ip in ("203.0.113.7", "198.51.100.20", "2001:db8::bad"):
+            self.select(ip)
+            self.rerun(self.app.checkbox(key=f"bl_confirm_{ip}").check())
+            self.rerun(self.app.button(key="bl_unblock_button").click())
+        self.assertIn("2001:db8::bad was removed", self.text("success"))
+        self.assertIn("No IPs are currently blocked", self.empty_states())
+        self.assertEqual(len(self.app.button), 0)
 
     def test_cancelling_leaves_the_entry_unchanged(self):
         self.select("203.0.113.7")
@@ -324,6 +413,34 @@ class TestSharedWithTrafficAnalysis(BlocklistPageTestCase):
 
 
 class TestSafety(BlocklistPageTestCase):
+
+    def test_uploaded_record_id_is_shown_as_plain_text(self):
+        record_id = "r1` ![px](http://example.invalid/a.png) ` <img src=x onerror=alert(1)>"
+        self.ips.blocklist.block("203.0.113.7", trigger=dict(TRIGGER, record_id=record_id))
+        self.start_page()
+        self.assertIn(html.escape(record_id), self.markup())                # shown, escaped
+        self.assertNotIn("<img", self.markup())
+        for kind in ("markdown", "caption", "info", "error", "warning"):    # never interpreted as Markdown
+            self.assertNotIn("example.invalid", self.text(kind))
+
+    def test_missing_ips_is_reported(self):
+        self.app = AppTest.from_function(blocklist_page_without_ips, default_timeout=60)
+        self.rerun()
+        self.assertIn("The simulated IPS is not available in this session.", self.text("error"))
+        self.assertEqual(self.metrics(), {})
+        self.assertEqual(len(self.app.button), 0)
+
+    def test_firewall_disclaimer_is_repeated_where_it_matters(self):
+        self.populate()
+        self.start_page()
+        self.assertIn("no operating-system firewall is changed", self.page_text())          # header
+        self.assertIn("real firewalls are not changed", self.text("caption"))               # beside Unblock
+        self.assertIn("**Not a real firewall:**", self.text("markdown"))                    # explanation
+
+    def test_protected_networks_are_listed(self):
+        self.start_page(sv.create_session_ips(self.engine, clock=self.clock, blocklist_config=BlocklistConfig(
+            protected_networks=("192.0.2.1/32", "2001:db8:ffff::/48"))))
+        self.assertIn("Protected networks (never auto-blocked): 192.0.2.1/32, 2001:db8:ffff::/48", self.text("caption"))
 
     def test_model_checksum_unchanged(self):
         before = sha256_of_file(DEFAULT_MODEL_PATH)

@@ -426,12 +426,13 @@ BASE_CSS = f"""
 .aiips-ph span {{ font-size:.82rem; color: var(--aiips-muted); }}
 
 /* page header: cobalt band with a dot grid */
-.st-key-ov_hero, .st-key-ta_hero, .st-key-th_hero {{ border-radius: 24px;
+.st-key-ov_hero, .st-key-ta_hero, .st-key-th_hero, .st-key-bl_hero {{ border-radius: 24px;
   background: radial-gradient(circle at 1px 1px, rgba(255,255,255,.13) 1px, transparent 1.5px) 0 0 / 18px 18px,
               linear-gradient(118deg, #1C36D9 0%, #2546F0 52%, #4A3DE6 100%);
   box-shadow: 0 30px 60px -42px rgba(28,54,217,.75); }}
-.st-key-ov_hero h1, .st-key-ta_hero h1, .st-key-th_hero h1 {{ color: #FFFFFF; font-weight: 650; padding: .1rem 0 .55rem; }}
-.st-key-ov_hero .aiips-eyebrow, .st-key-ta_hero .aiips-eyebrow, .st-key-th_hero .aiips-eyebrow {{ color: #BFD0FF; }}
+.st-key-ov_hero h1, .st-key-ta_hero h1, .st-key-th_hero h1, .st-key-bl_hero h1 {{ color: #FFFFFF; font-weight: 650; padding: .1rem 0 .55rem; }}
+.st-key-ov_hero .aiips-eyebrow, .st-key-ta_hero .aiips-eyebrow, .st-key-th_hero .aiips-eyebrow,
+.st-key-bl_hero .aiips-eyebrow {{ color: #BFD0FF; }}
 .aiips-lede {{ color: #DCE4FF; font-size: 1.04rem; line-height: 1.6; max-width: 46ch; margin: 0 0 1.1rem; }}
 .aiips-lede strong {{ color: #FFFFFF; font-weight: 600; }}
 /* stat bar, decision mix, panels, flow legend */
@@ -460,7 +461,8 @@ BASE_CSS = f"""
 @container (max-width: 330px) {{ .aiips-mix {{ grid-template-columns: 1fr; gap: .9rem; }} }}
 .aiips-pct {{ font-size:.76rem; color: var(--aiips-muted); margin-left:.3rem; font-variant-numeric: tabular-nums; }}
 
-[class*="st-key-ov_panel_"], [class*="st-key-ta_panel_"], [class*="st-key-th_panel_"] {{ background:#FFFFFF; border:1px solid #E9E6DF; border-radius: 20px;
+[class*="st-key-ov_panel_"], [class*="st-key-ta_panel_"], [class*="st-key-th_panel_"],
+[class*="st-key-bl_panel_"] {{ background:#FFFFFF; border:1px solid #E9E6DF; border-radius: 20px;
   padding: 1.2rem 1.4rem 1rem; box-shadow: 0 1px 0 rgba(20,26,58,.03); }}
 
 .aiips-legend {{ display:flex; flex-wrap:wrap; gap:.35rem 1.1rem; font-size:.78rem; color: var(--aiips-muted); margin:.55rem 0 0; }}
@@ -472,7 +474,7 @@ BASE_CSS = f"""
   .aiips-stat-mixcell {{ grid-column: span 2; order: 3; border-left: 0 !important; border-top: 1px solid var(--aiips-rule); }}
 }}
 @media (max-width: 640px) {{
-  .st-key-ov_hero, .st-key-ta_hero, .st-key-th_hero {{ border-radius: 18px; }}
+  .st-key-ov_hero, .st-key-ta_hero, .st-key-th_hero, .st-key-bl_hero {{ border-radius: 18px; }}
   .aiips-stat + .aiips-stat {{ border-left: 0; border-top: 1px solid var(--aiips-rule); }}
   .aiips-stat-mixcell {{ grid-column: auto; order: 0; }}
 }}
