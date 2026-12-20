@@ -1,4 +1,4 @@
-"""Traffic Analysis page (Day 11; "Cobalt Signal" redesign): upload -> validate -> process -> inspect.
+"""Traffic Analysis page (Day 11; ShabGard design): upload -> validate -> process -> inspect.
 
 * Validation uses services.validate_csv(); processing uses the session's
   existing SimulatedIPS through services.process_batch(). No second IPS or
@@ -62,31 +62,31 @@ PAGE_CSS = """
 .st-key-ta_hero .aiips-lede { margin: 0; max-width: 54ch; font-size: .98rem; }
 
 .ta-stages { position: relative; z-index: 3; margin: -3.4rem 1.6rem .4rem; padding: .95rem 1.5rem;
-  display: flex; background: #FFFFFF; border-radius: 18px;
-  box-shadow: 0 26px 50px -30px rgba(23,35,140,.5), 0 0 0 1px rgba(20,26,58,.05); }
+  display: flex; background: var(--aiips-surface); border-radius: 18px;
+  box-shadow: 0 26px 50px -30px rgba(7,13,27,.5), 0 0 0 1px rgba(11,23,48,.06); }
 .ta-stage { position: relative; display: flex; align-items: center; gap: .65rem; min-width: 0; margin: 0; padding: 0; }
 .ta-stage + .ta-stage { flex: 1 1 0; }
 .ta-stage + .ta-stage::before { content: ""; flex: 1 1 1rem; min-width: .6rem; height: 2px; margin: 0 .35rem 0 1rem; border-radius: 2px;
-  background: #DFE2EC; }
+  background: #E4DCCB; }
 .ta-stage.ta-done + .ta-stage::before { background: linear-gradient(90deg, var(--aiips-cobalt), var(--aiips-turquoise)); }
 .ta-dot { flex: none; display: grid; place-items: center; width: 2rem; height: 2rem; border-radius: 50%;
-  font: 600 .9rem/1 var(--aiips-display); background: #F1F2F7; color: var(--aiips-muted); }
+  font: 600 .9rem/1 var(--aiips-display); background: var(--aiips-cool); color: var(--aiips-muted); }
 .ta-name { font: 600 .95rem/1.2 var(--aiips-display); color: var(--aiips-muted); }
-.ta-done .ta-dot { background: #E6EBFE; color: var(--aiips-cobalt-deep); }
+.ta-done .ta-dot { background: #FBEBCB; color: var(--aiips-cobalt-deep); }
 .ta-done .ta-name, .ta-current .ta-name { color: var(--aiips-ink); }
-.ta-current .ta-dot { background: var(--aiips-cobalt); color: #FFFFFF; box-shadow: 0 0 0 4px rgba(37,70,240,.16); }
+.ta-current .ta-dot { background: var(--aiips-cobalt); color: #FFFFFF; box-shadow: 0 0 0 4px rgba(245,181,74,.5); }
 .ta-failed .ta-dot { background: #FDE9E6; color: #B8372B; }
 .ta-failed .ta-name { color: #B8372B; }
 
 .st-key-ta_hero .aiips-notice { margin: .4rem 0; }
 
 .ta-rules { margin: .8rem 0 .2rem; display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: .9rem 1rem; }
-.ta-rules div { border-top: 2px solid #DDE3FD; padding-top: .55rem; }
+.ta-rules div { border-top: 2px solid #F5B54A; padding-top: .55rem; }
 .ta-rules b { display: block; font: 600 1.25rem/1.1 var(--aiips-display); color: var(--aiips-ink); }
 .ta-rules span { font-size: .8rem; line-height: 1.4; color: var(--aiips-muted); }
 
 .ta-bar { margin: .9rem 0 0; grid-template-columns: minmax(0,1fr) minmax(0,2.7fr) minmax(0,1fr) minmax(0,1fr); box-shadow: none;
-  border: 1px solid #E9E6DF; }
+  border: 1px solid var(--aiips-rule); }
 .ta-detail { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 1rem 2rem; margin: 1.1rem 0 .2rem; }
 .ta-detail h4 { margin: 0; padding: 0; font: 600 .98rem/1.3 var(--aiips-display); color: var(--aiips-ink); }
 .ta-detail p { margin: .1rem 0 .7rem; font-size: .82rem; color: var(--aiips-muted); }
@@ -172,7 +172,7 @@ def results_detail(summary):
 
 
 def action_spec(frame, reduced=True):
-    """services.action_comparison_frame() -> grouped bars. Cobalt = policy, decision colour =
+    """services.action_comparison_frame() -> grouped bars. Blue = policy, decision colour =
     final action; every bar also carries its stage and count as text."""
     stages = list(dict.fromkeys(frame["stage"]))
     series = []
@@ -189,9 +189,9 @@ def action_spec(frame, reduced=True):
         "tooltip": {"trigger": "axis", "axisPointer": {"type": "shadow"}, "valueFormatter": "%,d records",
                     "confine": True},
         "xAxis": {"type": "category", "data": list(ACTIONS), "axisTick": {"show": False},
-                  "axisLabel": {"color": ui.INK, "fontWeight": 600}, "axisLine": {"lineStyle": {"color": "#D8D6CF"}}},
+                  "axisLabel": {"color": ui.INK, "fontWeight": 600}, "axisLine": {"lineStyle": {"color": "#D3C8B0"}}},
         "yAxis": {"type": "value", "minInterval": 1,
-                  "splitLine": {"lineStyle": {"type": "dashed", "color": "#ECEAE4"}}},
+                  "splitLine": {"lineStyle": {"type": "dashed", "color": "#E4DCCB"}}},
         "series": series,
         **ui.chart_motion(reduced),
     }
@@ -378,7 +378,7 @@ def _charts(processed, reduced):
         st.echarts_chart(action_spec(frame, reduced), key=key("actions"), height=ui.flow_height(rows) + 30,
                          alt="Grouped bars comparing records per action: " + "; ".join(
                              f"{r.stage} {r.action} {r.records}" for r in frame.itertuples()))
-        st.caption("Cobalt bars: the policy's own decision. Coloured bars: the final action after simulated "
+        st.caption("Blue bars: the policy's own decision. Coloured bars: the final action after simulated "
                    "IP enforcement.")
 
 

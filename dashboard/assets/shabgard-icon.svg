@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="ShabGard">
+  <defs>
+    <linearGradient id="m" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FFD98A"/><stop offset="1" stop-color="#F0A238"/></linearGradient>
+    <linearGradient id="n" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1C4684"/><stop offset="1" stop-color="#0B1B3A"/></linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#n)"/><path d="M24.98 18.75A18.5 18.5 0 1 0 45.77 42.14A15.8 15.8 0 1 1 24.98 18.75Z" fill="url(#m)"/><path d="M30.5 25Q43.5 13.4 56.5 25Q43.5 36.6 30.5 25Z" fill="#0B1730" stroke="url(#m)" stroke-width="2.6" stroke-linejoin="round"/><circle cx="43.5" cy="25" r="3.83" fill="url(#m)"/><circle cx="43.5" cy="25" r="1.62" fill="#0B1730"/>
+</svg>

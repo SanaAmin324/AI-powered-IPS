@@ -1,4 +1,4 @@
-"""Shared visual design system for the AI-IPS dashboard ("Cobalt Signal").
+"""Shared visual design system for the ShabGard dashboard ("Night and parchment").
 
 Presentation only: nothing here reads the model, the blocklist or the event
 database, and nothing changes application behaviour. Pages pass in values they
@@ -29,19 +29,28 @@ import streamlit as st
 
 from dashboard.services import ACTION_NAMES as ACTIONS, INVALID_CLASS_LABEL
 
-BRAND_MARK = Path(__file__).resolve().parent / "assets" / "aiips-mark.svg"
+ASSETS = Path(__file__).resolve().parent / "assets"
+BRAND_NAME = "ShabGard"
+BRAND_DESCRIPTOR = "AI-powered intrusion prevention system"
+BRAND_MARK = ASSETS / "shabgard-icon.svg"          # moon + eye: browser tab
+BRAND_SHIELD = ASSETS / "shabgard-shield.svg"      # collapsed sidebar
+BRAND_LOCKUP = ASSETS / "shabgard-lockup.svg"      # shield + name, for the night sidebar
+BRAND_MOON = ASSETS / "shabgard-moon.svg"          # moon + eye without a tile, for night headers
 
 # -- design tokens (mirror config.toml) --------------------------------------------
-INK = "#141A3A"
-INK_MUTED = "#4D5578"          # 7.4:1 on the ivory page
-PAGE = "#FAF8F4"
-SURFACE = "#FFFFFF"
-SURFACE_COOL = "#F1F2F7"
-RULE = "#E6E3DC"
-COBALT = "#2546F0"
-COBALT_DEEP = "#1C36D9"
+INK = "#0B1730"                # night navy: text, and the page headers
+INK_MUTED = "#4F5972"          # about 6:1 on parchment
+PAGE = "#F6F1E7"               # parchment
+SURFACE = "#FFFDF8"
+SURFACE_COOL = "#F0EADC"
+RULE = "#E4DCCB"
+NIGHT_DEEP = "#070D1B"
+GOLD = "#F5B54A"               # moon gold: main action, key figure, brand. Never a decision colour,
+                               # never text on parchment (contrast too low)
+COBALT = "#1F4E9E"             # sapphire: chart and link blue
+COBALT_DEEP = "#12305F"
 TURQUOISE = "#0EA5A4"
-MINT = "#7CF0D9"               # fingerprint cells on cobalt
+MINT = "#6FD3EE"               # star cyan: fingerprint cells on night navy
 VIOLET = "#7C5CFF"
 CORAL = "#F0584A"
 SKY = "#2E9BE0"
@@ -84,6 +93,11 @@ def _icon_css():
              "-webkit-mask: var(--m) center / contain no-repeat; mask: var(--m) center / contain no-repeat; }"]
     rules += [f".aiips-icon-{name.lower()} {{ --m: {_icon_url(path)}; }}" for name, path in _ICON_PATHS.items()]
     return "\n".join(rules)
+
+
+def file_url(path):
+    """A local SVG as a CSS data URI (no "<" reaches the stylesheet, no external request)."""
+    return "url(\"data:image/svg+xml," + urllib.parse.quote(path.read_text(encoding="utf-8"), safe="/:=' ") + "\")"
 
 
 def esc(value):
@@ -358,6 +372,13 @@ BASE_CSS = f"""
   --aiips-ease: cubic-bezier(.16,.84,.24,1);
   --aiips-display: "Space Grotesk", "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
 }}
+/* main action: moon gold with night ink (Streamlit's own disabled style is kept) */
+[data-testid="stBaseButton-primary"]:not(:disabled), [data-testid="stBaseButton-primaryFormSubmit"]:not(:disabled) {{
+  background: {GOLD}; border-color: {GOLD}; color: {INK}; }}
+[data-testid="stBaseButton-primary"]:not(:disabled):hover {{ background: #FFC869; border-color: #FFC869; color: {INK}; }}
+/* current page in the night sidebar */
+[data-testid="stSidebarNavLink"][aria-current="page"], [data-testid="stSidebarNavLink"][aria-current="page"] * {{ color: {GOLD}; }}
+[data-testid="stSidebar"] :focus-visible, [class*="_hero"] :focus-visible {{ outline-color: {GOLD}; }}
 :focus-visible {{ outline: 2px solid {COBALT}; outline-offset: 2px; border-radius: 4px; }}
 .aiips-sr {{ position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden;
   clip:rect(0,0,0,0); white-space:nowrap; border:0; }}
@@ -381,8 +402,8 @@ BASE_CSS = f"""
 
 /* ring gauge: conic sweep to the real percentage */
 .aiips-ring {{ display:inline-block; flex:none; border-radius:50%; position:relative;
-  background: conic-gradient(var(--c) calc(var(--p) * 1%), #ECEEF5 0); }}
-.aiips-ring::after {{ content:""; position:absolute; inset: 6px; border-radius:50%; background: #FFFFFF; }}
+  background: conic-gradient(var(--c) calc(var(--p) * 1%), #ECE5D6 0); }}
+.aiips-ring::after {{ content:""; position:absolute; inset: 6px; border-radius:50%; background: {SURFACE}; }}
 .aiips-sweep {{ animation: aiips-sweep 1.2s var(--aiips-ease) both; animation-delay: var(--rise, 0ms); }}
 @keyframes aiips-sweep {{ from {{ --p: 0; }} }}
 
@@ -403,20 +424,20 @@ BASE_CSS = f"""
   font-size:.86rem; line-height:1.5; }}
 .aiips-notice strong {{ font-weight:600; }}
 .aiips-notice-mark {{ flex:none; display:grid; place-items:center; width:1.7rem; height:1.7rem; border-radius:.5rem; }}
-.aiips-notice-light {{ background: #FFFFFF; border: 1px solid var(--aiips-rule); color: var(--aiips-muted); }}
+.aiips-notice-light {{ background: {SURFACE}; border: 1px solid var(--aiips-rule); color: var(--aiips-muted); }}
 .aiips-notice-light strong {{ color: var(--aiips-ink); }}
-.aiips-notice-light .aiips-notice-mark {{ background: #FFF1E4; color: #B5641A; }}
-.aiips-notice-light[data-notice="info"] .aiips-notice-mark {{ background: #EEF1FE; color: {COBALT}; }}
+.aiips-notice-light .aiips-notice-mark {{ background: #FBEBCB; color: #8A5A0C; }}
+.aiips-notice-light[data-notice="info"] .aiips-notice-mark {{ background: #E8EEF8; color: {COBALT}; }}
 .aiips-notice-light[data-notice="success"] .aiips-notice-mark {{ background: #E3F5EF; color: #0A7A61; }}
-.aiips-notice-dark {{ background: rgba(255,255,255,.1); border: 1px solid rgba(255,255,255,.24); color: #DCE4FF; }}
+.aiips-notice-dark {{ background: rgba(255,255,255,.06); border: 1px solid rgba(245,181,74,.34); color: #D5DCEB; }}
 .aiips-notice-dark strong {{ color: #FFFFFF; }}
-.aiips-notice-dark .aiips-notice-mark {{ background: #FFFFFF; color: {COBALT}; }}
+.aiips-notice-dark .aiips-notice-mark {{ background: {GOLD}; color: {INK}; }}
 
 /* empty state */
-.aiips-empty {{ display:flex; gap:.85rem; align-items:center; padding: 1.1rem 1.2rem; border: 1px dashed #CDD3EE;
-  border-radius: .8rem; background: #FBFBFE; color: var(--aiips-muted); font-size:.9rem; line-height:1.45; }}
+.aiips-empty {{ display:flex; gap:.85rem; align-items:center; padding: 1.1rem 1.2rem; border: 1px dashed #D3C8B0;
+  border-radius: .8rem; background: #FBF7EE; color: var(--aiips-muted); font-size:.9rem; line-height:1.45; }}
 .aiips-empty-mark {{ display:grid; place-items:center; flex:none; width:2.3rem; height:2.3rem;
-  border-radius:.6rem; background:#EEF1FE; color: {COBALT}; }}
+  border-radius:.6rem; background:#E8EEF8; color: {COBALT}; }}
 .aiips-empty strong {{ display:block; color: var(--aiips-ink); font: 600 .95rem/1.3 var(--aiips-display); }}
 
 /* panel heading */
@@ -425,24 +446,33 @@ BASE_CSS = f"""
   color: var(--aiips-ink); }}
 .aiips-ph span {{ font-size:.82rem; color: var(--aiips-muted); }}
 
-/* page header: cobalt band with a dot grid */
+/* page header: night sky with a few still stars (at the edges, never behind text) and a soft moon glow */
 .st-key-ov_hero, .st-key-ta_hero, .st-key-th_hero, .st-key-bl_hero, .st-key-ev_hero {{ border-radius: 24px;
-  background: radial-gradient(circle at 1px 1px, rgba(255,255,255,.13) 1px, transparent 1.5px) 0 0 / 18px 18px,
-              linear-gradient(118deg, #1C36D9 0%, #2546F0 52%, #4A3DE6 100%);
-  box-shadow: 0 30px 60px -42px rgba(28,54,217,.75); }}
+  background: radial-gradient(circle at 1.5% 38%, rgba(248,242,228,.75) 1px, transparent 1.6px),
+              radial-gradient(circle at 46% 4%, rgba(248,242,228,.5) 1px, transparent 1.6px),
+              radial-gradient(circle at 98% 70%, rgba(111,211,238,.6) 1px, transparent 1.7px),
+              radial-gradient(circle at 71% 5%, rgba(245,181,74,.8) 1.3px, transparent 2px),
+              radial-gradient(circle at 98.5% 30%, rgba(248,242,228,.65) 1px, transparent 1.6px),
+              radial-gradient(circle at 90% 4%, rgba(248,242,228,.45) 1px, transparent 1.6px),
+              radial-gradient(60% 120% at 22% 0%, rgba(245,181,74,.13), transparent 70%),
+              linear-gradient(118deg, {NIGHT_DEEP} 0%, {INK} 52%, #16305C 100%);
+  box-shadow: 0 30px 60px -42px rgba(7,13,27,.8); }}
 .st-key-ov_hero h1, .st-key-ta_hero h1, .st-key-th_hero h1, .st-key-bl_hero h1,
 .st-key-ev_hero h1 {{ color: #FFFFFF; font-weight: 650; padding: .1rem 0 .55rem; }}
 .st-key-ov_hero .aiips-eyebrow, .st-key-ta_hero .aiips-eyebrow, .st-key-th_hero .aiips-eyebrow,
-.st-key-bl_hero .aiips-eyebrow, .st-key-ev_hero .aiips-eyebrow {{ color: #BFD0FF; }}
-.aiips-lede {{ color: #DCE4FF; font-size: 1.04rem; line-height: 1.6; max-width: 46ch; margin: 0 0 1.1rem; }}
+.st-key-bl_hero .aiips-eyebrow, .st-key-ev_hero .aiips-eyebrow {{ color: {GOLD}; }}
+.aiips-descriptor {{ margin: 0 0 .9rem; font: 600 .95rem/1.35 var(--aiips-display); color: #F8F2E4; }}
+[data-testid="stSidebarLogo"] {{ height: auto; width: 13rem; max-width: 100%; }}
+.aiips-lede {{ color: #D5DCEB; font-size: 1.04rem; line-height: 1.6; max-width: 46ch; margin: 0 0 1.1rem; }}
 .aiips-lede strong {{ color: #FFFFFF; font-weight: 600; }}
 /* stat bar, decision mix, panels, flow legend */
-.aiips-bar {{ position: relative; z-index: 3; display:grid; background:#FFFFFF;
-  border-radius: 20px; overflow: hidden; box-shadow: 0 26px 50px -30px rgba(23,35,140,.5), 0 0 0 1px rgba(20,26,58,.05); }}
+.aiips-bar {{ position: relative; z-index: 3; display:grid; background:{SURFACE};
+  border-radius: 20px; overflow: hidden; box-shadow: 0 26px 50px -30px rgba(7,13,27,.5), 0 0 0 1px rgba(11,23,48,.06); }}
 .aiips-stat {{ padding: 1.1rem 1.3rem 1.05rem; min-width:0; display:flex; flex-direction:column; gap:.45rem; }}
 .aiips-stat + .aiips-stat {{ border-left: 1px solid var(--aiips-rule); }}
-.aiips-stat-cobalt {{ background: var(--aiips-cobalt); color:#FFFFFF; }}
-.aiips-stat-cobalt .aiips-lbl, .aiips-stat-cobalt .aiips-sub {{ color: rgba(255,255,255,.86); }}
+/* the key figure of a bar: moon gold with night ink (about 10:1) */
+.aiips-stat-cobalt {{ background: {GOLD}; color: {INK}; }}
+.aiips-stat-cobalt .aiips-lbl, .aiips-stat-cobalt .aiips-sub {{ color: {INK}; }}
 .aiips-stat-coral {{ background: #FDEDEA; color: #9E2E24; }}
 .aiips-stat-coral .aiips-lbl, .aiips-stat-coral .aiips-sub {{ color: #8F3A30; }}
 .aiips-lbl {{ font: 600 .68rem/1.2 var(--aiips-display); letter-spacing:.13em; text-transform:uppercase; color: var(--aiips-muted); }}
@@ -463,7 +493,7 @@ BASE_CSS = f"""
 .aiips-pct {{ font-size:.76rem; color: var(--aiips-muted); margin-left:.3rem; font-variant-numeric: tabular-nums; }}
 
 [class*="st-key-ov_panel_"], [class*="st-key-ta_panel_"], [class*="st-key-th_panel_"],
-[class*="st-key-bl_panel_"], [class*="st-key-ev_panel_"] {{ background:#FFFFFF; border:1px solid #E9E6DF; border-radius: 20px;
+[class*="st-key-bl_panel_"], [class*="st-key-ev_panel_"] {{ background:{SURFACE}; border:1px solid {RULE}; border-radius: 20px;
   padding: 1.2rem 1.4rem 1rem; box-shadow: 0 1px 0 rgba(20,26,58,.03); }}
 
 .aiips-legend {{ display:flex; flex-wrap:wrap; gap:.35rem 1.1rem; font-size:.78rem; color: var(--aiips-muted); margin:.55rem 0 0; }}

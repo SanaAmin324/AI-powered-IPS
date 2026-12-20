@@ -8,7 +8,7 @@
   COUNT queries only.
 * Read-only: nothing is logged automatically, historical events are never
   changed and the session blocklist is not touched.
-* Design: shared "Cobalt Signal" components from dashboard/ui.py. Stored text
+* Design: shared ShabGard components from dashboard/ui.py. Stored text
   (e.g. uploaded record IDs) is HTML-escaped with ui.esc(), never shown as Markdown.
 """
 
@@ -55,21 +55,21 @@ PAGE_CSS = """
 .st-key-ev_panel_session .aiips-notice { margin-top: .9rem; }
 
 .ev-bar { margin: .6rem 0 0; grid-template-columns: minmax(0,1fr) minmax(0,2.7fr) minmax(0,1fr) minmax(0,1fr); box-shadow: none;
-  border: 1px solid #E9E6DF; }
+  border: 1px solid var(--aiips-rule); }
 .ev-more { margin: 1.1rem 0 .2rem; }
 .ev-more h4 { margin: 0; padding: 0; font: 600 .98rem/1.3 var(--aiips-display); color: var(--aiips-ink); }
 .ev-more p { margin: .1rem 0 .7rem; font-size: .82rem; color: var(--aiips-muted); }
 .ev-figures { display: flex; flex-wrap: wrap; gap: .8rem 1.8rem; }
 .ev-figure { display: flex; flex-direction: column; align-items: flex-start; gap: .4rem; color: var(--aiips-ink); }
 
-.ev-code { font: 500 .78rem/1.45 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--aiips-ink); background: #F1F2F7;
+.ev-code { font: 500 .78rem/1.45 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--aiips-ink); background: var(--aiips-cool);
   border-radius: .35rem; padding: .12rem .38rem; overflow-wrap: anywhere; }
 .ev-steps { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 1.6rem; margin-top: .3rem; }
 .ev-step { min-width: 0; }
 .ev-step-top { display: flex; align-items: center; gap: .6rem; margin-bottom: .8rem; }
 .ev-step-top h4 { margin: 0; padding: 0; font: 600 .95rem/1.2 var(--aiips-display); color: var(--aiips-ink); }
 .ev-dot { flex: none; display: grid; place-items: center; width: 1.9rem; height: 1.9rem; border-radius: 50%;
-  background: #E6EBFE; color: var(--aiips-cobalt-deep); font: 600 .88rem/1 var(--aiips-display); }
+  background: #FBEBCB; color: var(--aiips-cobalt-deep); font: 600 .88rem/1 var(--aiips-display); }
 .ev-step-top::after { content: ""; flex: 1 1 auto; height: 2px; margin-right: -1rem; border-radius: 2px;
   background: linear-gradient(90deg, var(--aiips-cobalt), var(--aiips-turquoise)); }
 .ev-step:last-child .ev-step-top::after { display: none; }
@@ -82,14 +82,14 @@ PAGE_CSS = """
 .ev-fields dt { font-size: .82rem; font-weight: 400; color: var(--aiips-muted); }
 .ev-fields dd { margin: 0; min-width: 0; font-size: .88rem; font-weight: 600; color: var(--aiips-ink); overflow-wrap: anywhere; }
 .ev-fields dd small { font-size: .78rem; font-weight: 500; color: var(--aiips-muted); }
-.ev-why { margin: .6rem 0 0; padding: .7rem .85rem; border-radius: .7rem; background: #F4F6FE; font-size: .86rem; line-height: 1.5;
+.ev-why { margin: .6rem 0 0; padding: .7rem .85rem; border-radius: .7rem; background: #F8F2E4; font-size: .86rem; line-height: 1.5;
   color: var(--aiips-ink); overflow-wrap: anywhere; }
 
 .ev-bars { display: grid; gap: .85rem; margin: .5rem 0 .3rem; padding: 0; }
 .ev-row-top { display: flex; justify-content: space-between; align-items: baseline; gap: .8rem; margin-bottom: .3rem; }
 .ev-row-top span { font-size: .86rem; color: var(--aiips-ink); overflow-wrap: anywhere; }
 .ev-row-top b { font: 600 1rem/1 var(--aiips-display); color: var(--aiips-ink); font-variant-numeric: tabular-nums; }
-.ev-track { height: 10px; border-radius: 5px; background: #ECEEF5; overflow: hidden; }
+.ev-track { height: 10px; border-radius: 5px; background: #ECE5D6; overflow: hidden; }
 .ev-track i { display: block; height: 100%; min-width: 4px; border-radius: 5px; background: var(--c); width: var(--w);
   transform-origin: left; }
 
@@ -412,7 +412,7 @@ def _filtered_charts(db_path, filters, reduced):
         st.echarts_chart(action_spec(frame, reduced), key=_chart_key("actions", reduced), height=300,
                          alt="Grouped bars comparing events per action: " + "; ".join(
                              f"{r.stage} {r.action} {r.records}" for r in frame.itertuples()))
-        st.caption("Cobalt bars: the policy's own decision. Coloured bars: the final action after simulated "
+        st.caption("Blue bars: the policy's own decision. Coloured bars: the final action after simulated "
                    "IP enforcement.")
     with panels.container(key="ev_panel_enforcement", height="stretch"):
         ui.render(ui.panel_heading("Enforcement results", "Current search only"))

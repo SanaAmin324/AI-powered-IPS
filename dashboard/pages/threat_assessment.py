@@ -6,7 +6,7 @@ never calls the prediction engine or the IPS again, never touches the
 blocklist and never writes the event log - choosing another batch or record
 only changes what is displayed.
 
-Design: shared "Cobalt Signal" components from dashboard/ui.py. Uploaded text
+Design: shared ShabGard components from dashboard/ui.py. Uploaded text
 (labels, record IDs, IPs) is HTML-escaped with ui.esc(), never shown as Markdown.
 """
 
@@ -54,14 +54,14 @@ PAGE_CSS = """
 .st-key-th_panel_batch { position: relative; z-index: 3; width: calc(100% - 3.2rem) !important; margin: -3.4rem 1.6rem 0; }
 
 .th-bar { margin: .9rem 0 0; grid-template-columns: minmax(0,1fr) minmax(0,2.7fr) minmax(0,1fr) minmax(0,1fr); box-shadow: none;
-  border: 1px solid #E9E6DF; }
+  border: 1px solid var(--aiips-rule); }
 .th-detail { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 1rem 2rem; margin: 1.1rem 0 .2rem; }
 .th-detail h4 { margin: 0; padding: 0; font: 600 .98rem/1.3 var(--aiips-display); color: var(--aiips-ink); }
 .th-detail p { margin: .1rem 0 .7rem; font-size: .82rem; color: var(--aiips-muted); }
 .th-figures { display: flex; flex-wrap: wrap; gap: .8rem 1.8rem; }
 .th-figure { display: flex; flex-direction: column; align-items: flex-start; gap: .4rem; color: var(--aiips-ink); }
 
-.th-code { font: 500 .78rem/1.45 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--aiips-ink); background: #F1F2F7;
+.th-code { font: 500 .78rem/1.45 ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--aiips-ink); background: var(--aiips-cool);
   border-radius: .35rem; padding: .12rem .38rem; overflow-wrap: anywhere; }
 .th-record { margin: .3rem 0 .9rem; font: 600 1.1rem/1.35 var(--aiips-display); color: var(--aiips-ink); overflow-wrap: anywhere; }
 .th-record span { font: 400 .86rem/1.4 Inter, system-ui, sans-serif; color: var(--aiips-muted); margin-left: .6rem; }
@@ -70,7 +70,7 @@ PAGE_CSS = """
 .th-step-top { display: flex; align-items: center; gap: .6rem; margin-bottom: .8rem; }
 .th-step-top h4 { margin: 0; padding: 0; font: 600 .95rem/1.2 var(--aiips-display); color: var(--aiips-ink); }
 .th-dot { flex: none; display: grid; place-items: center; width: 1.9rem; height: 1.9rem; border-radius: 50%;
-  background: #E6EBFE; color: var(--aiips-cobalt-deep); font: 600 .88rem/1 var(--aiips-display); }
+  background: #FBEBCB; color: var(--aiips-cobalt-deep); font: 600 .88rem/1 var(--aiips-display); }
 .th-step-top::after { content: ""; flex: 1 1 auto; height: 2px; margin-right: -1rem; border-radius: 2px;
   background: linear-gradient(90deg, var(--aiips-cobalt), var(--aiips-turquoise)); }
 .th-step:last-child .th-step-top::after { display: none; }
@@ -83,7 +83,7 @@ PAGE_CSS = """
   border-top: 1px solid var(--aiips-rule); }
 .th-fields dt { font-size: .82rem; font-weight: 400; color: var(--aiips-muted); }
 .th-fields dd { margin: 0; font-size: .88rem; font-weight: 600; color: var(--aiips-ink); overflow-wrap: anywhere; }
-.th-why { margin: .6rem 0 0; padding: .7rem .85rem; border-radius: .7rem; background: #F4F6FE; font-size: .86rem; line-height: 1.5;
+.th-why { margin: .6rem 0 0; padding: .7rem .85rem; border-radius: .7rem; background: #F8F2E4; font-size: .86rem; line-height: 1.5;
   color: var(--aiips-ink); }
 .th-small { margin: .5rem 0 0; font-size: .8rem; line-height: 1.45; color: var(--aiips-muted); }
 
@@ -91,7 +91,7 @@ PAGE_CSS = """
 .th-row-top { display: flex; justify-content: space-between; align-items: baseline; gap: .8rem; margin-bottom: .3rem; }
 .th-row-top .th-code { background: none; padding: 0; }
 .th-row-top b { font: 600 1rem/1 var(--aiips-display); color: var(--aiips-ink); font-variant-numeric: tabular-nums; }
-.th-track { height: 10px; border-radius: 5px; background: #ECEEF5; overflow: hidden; }
+.th-track { height: 10px; border-radius: 5px; background: #ECE5D6; overflow: hidden; }
 .th-track i { display: block; height: 100%; min-width: 4px; border-radius: 5px; background: var(--c); width: var(--w);
   transform-origin: left; }
 
@@ -338,7 +338,7 @@ def _policy_vs_final(processed, summary, table, reduced):
                          key=f"threat_actions_{processed.run_id}_{'still' if reduced else 'motion'}",
                          alt="Grouped bars comparing records per action: " + "; ".join(
                              f"{r.stage.split(' (')[0]} {r.action} {r.records}" for r in frame.itertuples()))
-        st.caption("Cobalt bars: the policy's own decision. Coloured bars: the final action after simulated "
+        st.caption("Blue bars: the policy's own decision. Coloured bars: the final action after simulated "
                    "IP enforcement.")
     with panels.container(key="th_panel_changes", height="stretch"):
         ui.render('<h3 class="th-sub th-sub-first">Decisions changed by enforcement</h3>')

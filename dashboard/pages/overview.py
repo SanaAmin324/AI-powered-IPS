@@ -1,4 +1,4 @@
-"""Overview page - the dashboard's landing page (Day 11; "Cobalt Signal" redesign).
+"""Overview page - the dashboard's landing page (Day 11; ShabGard design).
 
 Shows system status, the current session's results, recent logged events and
 charts. It only READS existing session objects (it never creates a second IPS or
@@ -35,17 +35,26 @@ FILTER_KEY = "overview_action_filter"
 FILTER_ALL = "All"
 FILTER_OPTIONS = (FILTER_ALL,) + ACTIONS
 RECENT_LIMIT = 10
+TAGLINE = "Awake while you sleep."
+URDU_NAME = "شب گرد"
 
 # No "<" may appear in injected CSS: st.html's sanitiser drops a <style> element
 # whose text contains one.
 PAGE_CSS = """
 .st-key-ov_hero { padding: 2.1rem 2.3rem 5.6rem; }
-.st-key-ov_hero h1 { font-size: clamp(3rem, 5.6vw, 4.6rem); line-height: .95; letter-spacing: -.045em; }
-.ov-fp { background: rgba(8,16,92,.28); border: 1px solid rgba(255,255,255,.22); border-radius: 18px;
+.st-key-ov_hero h1 { font-size: 1.55rem; line-height: 1.15; letter-spacing: -.02em; }
+.ov-brand { display:flex; align-items:center; gap: 1.2rem; margin: .9rem 0 .7rem; }
+.ov-moon { flex:none; width: clamp(4.2rem, 7vw, 6rem); aspect-ratio: 100 / 92; background: var(--moon) center / contain no-repeat; }
+.ov-name { margin:0; font: 650 clamp(2rem, 3.9vw, 3.3rem)/1 var(--aiips-display); letter-spacing:.1em; color:#F8F2E4; }
+.ov-tag { display:flex; flex-wrap:wrap; align-items:baseline; gap:.2rem 1rem; margin:.5rem 0 0; font: 500 1.05rem/1.4 var(--aiips-display);
+  color: #F5B54A; }
+.ov-urdu { font: 400 1.35rem/1.5 "Noto Nastaliq Urdu", "Jameel Noori Nastaleeq", "Urdu Typesetting", "Segoe UI", Tahoma, sans-serif;
+  color:#F8F2E4; }
+.ov-fp { background: rgba(7,13,27,.5); border: 1px solid rgba(245,181,74,.34); border-radius: 18px;
   padding: 1rem 1.1rem 1.05rem; color: #FFFFFF; }
 .ov-fp-top { display:flex; justify-content:space-between; align-items:center; gap:.6rem; margin-bottom:.8rem;
-  font: 600 .68rem/1 var(--aiips-display); letter-spacing:.14em; text-transform:uppercase; color:#C9D5FF; }
-.ov-fp-ok { display:inline-flex; gap:.3rem; align-items:center; background: var(--aiips-mint); color:#0B1A5E;
+  font: 600 .68rem/1 var(--aiips-display); letter-spacing:.14em; text-transform:uppercase; color:#D5DCEB; }
+.ov-fp-ok { display:inline-flex; gap:.3rem; align-items:center; background: var(--aiips-mint); color:#0B1730;
   padding:.34rem .55rem; border-radius:999px; letter-spacing:.08em; }
 .ov-fp-bad { background:#FFD9D4; color:#8A1F14; }
 .ov-fp-grid { display:grid; grid-template-columns: repeat(16, minmax(0,1fr)); gap: 3px; }
@@ -54,17 +63,17 @@ PAGE_CSS = """
 .ov-fp-grid i:hover { transform: scale(1.4); }
 .aiips-cell { animation: ov-cell .5s ease-out both; animation-delay: calc(var(--k) * 10ms + 250ms); }
 @keyframes ov-cell { from { opacity: 0; transform: scale(.3); } }
-.ov-fp-cap { margin:.55rem 0 0; font-size:.72rem; color:#B3C2FF; }
+.ov-fp-cap { margin:.55rem 0 0; font-size:.72rem; color:#B9C4DA; }
 .ov-fp-meta { display:grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap:.6rem; margin-top:.85rem;
   padding-top:.8rem; border-top: 1px solid rgba(255,255,255,.18); }
 .ov-fp-meta .ov-fp-k { display:block; font: 600 .62rem/1.2 var(--aiips-display); letter-spacing:.12em; text-transform:uppercase;
-  color:#C9D5FF; margin-bottom:.4rem; }
+  color:#D5DCEB; margin-bottom:.4rem; }
 .ov-fp-hash { margin:.75rem 0 0; font: 500 .7rem/1.55 Consolas, "Cascadia Mono", ui-monospace, monospace;
-  color:#C2CEFF; word-spacing:.25em; }
+  color:#B9C4DA; word-spacing:.25em; }
 
 .ov-rail { display:flex; flex-wrap:wrap; align-items:center; row-gap:.55rem; margin:.8rem 0 .2rem; }
 .ov-stage { display:inline-flex; gap:.4rem; align-items:center; padding:.42rem .62rem; border-radius:.6rem;
-  background:#F2F4FE; font-size:.8rem; color: var(--aiips-ink); white-space:nowrap; }
+  background:#F3EDE0; font-size:.8rem; color: var(--aiips-ink); white-space:nowrap; }
 .ov-stage b { font: 700 .84rem/1 var(--aiips-display); color: var(--aiips-cobalt); }
 .ov-wire { flex: 1 1 1.6rem; min-width:1.6rem; height:2px; margin:0 .45rem; border-radius:2px; position:relative;
   background: linear-gradient(90deg, var(--aiips-cobalt), var(--aiips-turquoise)); transform-origin: left center; }
@@ -156,7 +165,7 @@ def score_spec(points, policy, reduced=True):
                                    {"xAxis": block, "name": f"BLOCK from {block:.2f}"}]}}
     series = [guide] + [{
         "type": "scatter", "name": a, "data": points[a], "symbolSize": 11,
-        "itemStyle": {"color": DECISIONS[a]["color"], "borderColor": "#FFFFFF", "borderWidth": 1.5},
+        "itemStyle": {"color": DECISIONS[a]["color"], "borderColor": ui.SURFACE, "borderWidth": 1.5},
         "emphasis": {"scale": 1.6}, "tooltip": {"formatter": "{a} · {@[2]} · score {@[0]}"},
     } for a in ACTIONS]
     return {
@@ -166,7 +175,7 @@ def score_spec(points, policy, reduced=True):
         "tooltip": {"trigger": "item"},
         "xAxis": {"type": "value", "min": 0, "max": 1, "name": "Malicious score (uncalibrated)",
                   "nameLocation": "middle", "nameGap": 28, "splitLine": {"show": False},
-                  "axisLine": {"lineStyle": {"color": "#D8D6CF"}}},
+                  "axisLine": {"lineStyle": {"color": "#D3C8B0"}}},
         "yAxis": {"type": "value", "min": -1, "max": 1, "show": False},
         "series": series,
         **ui.chart_motion(reduced, duration=800),
@@ -209,7 +218,7 @@ def activity_spec(source, active_filter=FILTER_ALL, reduced=True):
             "type": "bar", "id": action, "name": action, "stack": "events",
             "encode": {"x": TIME_COLUMN, "y": action, "tooltip": [action]},
             "barMaxWidth": 26, "selectedMode": "single",
-            "itemStyle": {"color": DECISIONS[action]["color"], "borderColor": "#FFFFFF", "borderWidth": 1,
+            "itemStyle": {"color": DECISIONS[action]["color"], "borderColor": ui.SURFACE, "borderWidth": 1,
                           "opacity": 0.22 if dimmed else 1},
             "emphasis": {"focus": "series"},
             "select": {"itemStyle": {"color": DECISIONS[action]["color"], "borderColor": ui.INK,
@@ -220,9 +229,9 @@ def activity_spec(source, active_filter=FILTER_ALL, reduced=True):
         "legend": {"top": 0, "right": 0, "icon": "roundRect", "itemWidth": 10, "itemHeight": 10, "itemGap": 14},
         "tooltip": {"trigger": "axis", "axisPointer": {"type": "shadow"}, "valueFormatter": "%,d events"},
         "grid": {"left": 6, "right": 8, "top": 32, "bottom": 6, "containLabel": True},
-        "xAxis": {"type": "category", "axisTick": {"show": False}, "axisLine": {"lineStyle": {"color": "#D8D6CF"}}},
+        "xAxis": {"type": "category", "axisTick": {"show": False}, "axisLine": {"lineStyle": {"color": "#D3C8B0"}}},
         "yAxis": {"type": "value", "minInterval": 1,
-                  "splitLine": {"lineStyle": {"type": "dashed", "color": "#ECEAE4"}}},
+                  "splitLine": {"lineStyle": {"type": "dashed", "color": "#E4DCCB"}}},
         "series": series,
         **ui.chart_motion(reduced),
     }
@@ -274,6 +283,15 @@ def fingerprint(engine_loaded, meta):
   </div>
   <p class="ov-fp-hash"><span class="aiips-sr">SHA-256: </span>{esc(grouped)}</p>
 </figure>"""
+
+
+def brand():
+    """The system's name, tagline and Urdu name. Decoration and text only: the simulation
+    notice stays directly below it."""
+    return ('<div class="ov-brand"><span class="ov-moon" aria-hidden="true"></span><div>'
+            f'<p class="ov-name">{esc(ui.BRAND_NAME.upper())}</p>'
+            f'<p class="ov-tag"><span>{esc(TAGLINE)}</span>'
+            f'<span class="ov-urdu" lang="ur" dir="rtl">{esc(URDU_NAME)}</span></p></div></div>')
 
 
 def vitals(summary):
@@ -341,7 +359,7 @@ def _hero(engine_loaded, meta):
     with st.container(key="ov_hero"):
         story, seal = st.columns([1.3, 1], gap="large", vertical_alignment="center")
         with story:
-            ui.render(ui.eyebrow("AI-powered intrusion prevention · local academic simulation"))
+            ui.render(ui.eyebrow("AI-powered intrusion prevention · local academic simulation") + brand())
             st.title("Overview")
             ui.render('<p class="aiips-lede aiips-rise" style="--rise:80ms">Each uploaded flow record is validated, '
                       'scored by the saved random-forest model and resolved into an <strong>ALLOW</strong>, '
@@ -489,7 +507,7 @@ def _guidance():
 
 
 def render():
-    ui.render(f"<style>{PAGE_CSS}</style>")
+    ui.render(f"<style>{PAGE_CSS}\n.ov-moon {{ --moon: {ui.file_url(ui.BRAND_MOON)}; }}</style>")
     state = st.session_state
     db_path = state.get("db_path", str(DEFAULT_DB_PATH))
     ips = state.get("ips")

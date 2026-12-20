@@ -1,5 +1,5 @@
 """Tests for the dashboard design system (dashboard/ui.py, theme config) and the
-"Cobalt Signal" Overview page.
+ShabGard Overview page.
 
 Presentation only - but the figures, the checksum fingerprint, the flow diagram,
 the score strip, escaping, offline assets and reduced-motion handling are all
@@ -76,6 +76,16 @@ class Engine:
 
 # -- theme and assets ------------------------------------------------------------------
 
+def contrast(first, second):
+    """WCAG contrast ratio of two #RRGGBB colours."""
+    def luminance(colour):
+        parts = [int(colour[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        r, g, b = (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in parts)
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    high, low = sorted((luminance(first), luminance(second)), reverse=True)
+    return (high + 0.05) / (low + 0.05)
+
+
 class TestThemeConfiguration(unittest.TestCase):
 
     def setUp(self):
@@ -83,13 +93,29 @@ class TestThemeConfiguration(unittest.TestCase):
             self.config = tomllib.load(handle)
         self.theme = self.config["theme"]
 
-    def test_light_first_cobalt_theme(self):
+    def test_parchment_pages_and_night_sidebar(self):
         self.assertEqual(self.theme["base"], "light")
         self.assertEqual(self.theme["backgroundColor"], ui.PAGE)
         self.assertEqual(self.theme["textColor"], ui.INK)
         self.assertEqual(self.theme["primaryColor"], ui.COBALT)
-        self.assertEqual(self.theme["sidebar"]["backgroundColor"], "#FFFFFF")     # no lavender sidebar
+        sidebar = self.theme["sidebar"]
+        self.assertEqual(sidebar["backgroundColor"], ui.NIGHT_DEEP)
+        self.assertEqual(sidebar["primaryColor"], ui.GOLD)
+        self.assertGreaterEqual(contrast(sidebar["textColor"], sidebar["backgroundColor"]), 7)
         self.assertEqual(len(self.theme["chartSequentialColors"]), 10)
+
+    def test_brand_colours_are_readable_and_never_mean_a_decision(self):
+        for text, background in ((ui.INK, ui.PAGE), (ui.INK_MUTED, ui.PAGE), (ui.INK, ui.GOLD), (ui.COBALT, ui.SURFACE),
+                                 (ui.GOLD, ui.INK), (ui.INK_MUTED, ui.SURFACE)):
+            self.assertGreaterEqual(contrast(text, background), 4.5, (text, background))
+        self.assertNotIn(ui.GOLD, {tone for d in ui.DECISIONS.values() for tone in (d["color"], d["ink"], d["tint"])})
+
+    def test_pages_keep_no_colour_or_wording_of_the_old_theme(self):
+        old = ("#E6EBFE", "#F4F6FE", "#ECEEF5", "#F1F2F7", "#DDE3FD", "#DFE2EC", "#2546F0", "rgba(37,70,240", "Cobalt bars",
+               "Cobalt Signal")
+        for path in [ROOT / "dashboard" / "ui.py", *(ROOT / "dashboard" / "pages").glob("*.py")]:
+            source = path.read_text(encoding="utf-8")
+            self.assertEqual([value for value in old if value in source], [], path.name)
 
     def test_decision_colours_match_the_design_tokens(self):
         self.assertEqual(self.theme["greenColor"], ui.DECISIONS["ALLOW"]["color"])
@@ -120,12 +146,14 @@ class TestThemeConfiguration(unittest.TestCase):
         self.assertTrue(all(p.suffix in (".woff2", ".txt") for p in files), files)
 
     def test_brand_mark_is_local_and_static(self):
-        """Favicon + sidebar logo come from a local SVG (no external icon request)."""
-        svg = ui.BRAND_MARK.read_text(encoding="utf-8")
-        self.assertTrue(svg.lstrip().startswith("<svg"))
-        for forbidden in ("<script", "href=", "https://", "onload", "foreignObject"):
-            self.assertNotIn(forbidden, svg)
-        self.assertNotIn("http://", svg.replace("http://www.w3.org/2000/svg", ""))
+        """Favicon, sidebar logo and header art are local SVGs (no external request)."""
+        for path in (ui.BRAND_MARK, ui.BRAND_SHIELD, ui.BRAND_LOCKUP, ui.BRAND_MOON):
+            svg = path.read_text(encoding="utf-8")
+            self.assertTrue(svg.lstrip().startswith("<svg"), path.name)
+            for forbidden in ("<script", "href=", "https://", "onload", "foreignObject"):
+                self.assertNotIn(forbidden, svg)
+            self.assertNotIn("http://", svg.replace("http://www.w3.org/2000/svg", ""))
+            self.assertNotIn("<", ui.file_url(path))                         # safe inside injected CSS
         source = (ROOT / "dashboard" / "app.py").read_text(encoding="utf-8")
         self.assertNotIn(":material/shield:", source)
         self.assertIn("page_icon=str(ui.BRAND_MARK)", source)
@@ -521,6 +549,19 @@ class TestOverviewRedesign(unittest.TestCase):
         self.assertIn("No scored records yet", text_of(markup))
         charts = [e.key for e in app.main if getattr(e, "type", None) == "echarts_chart"]
         self.assertEqual(charts, ["overview_activity_still"])           # only the database chart
+
+    def test_brand_is_shown_with_the_simulation_notice(self):
+        self.assertIn("SHABGARD", ov.brand())
+        app = AppTest.from_file(APP, default_timeout=60)
+        app.session_state["db_path"] = str(self.db)
+        app.run()
+        self.assertEqual(len(app.exception), 0, [e.value for e in app.exception])
+        hero = next(e.value for e in app.main.html if 'class="ov-brand"' in e.value)
+        self.assertIn(ov.TAGLINE, hero)
+        self.assertIn(f'lang="ur" dir="rtl">{ov.URDU_NAME}<', hero)
+        page = " ".join(e.value for e in app.main.html)
+        self.assertIn(ui.SIMULATION_NOTICE[0], page)                         # the tagline never stands alone
+        self.assertIn(ui.BRAND_DESCRIPTOR, " ".join(e.value for e in app.sidebar.html))
 
     def test_overview_markup_is_safe(self):
         app = self.run_app()

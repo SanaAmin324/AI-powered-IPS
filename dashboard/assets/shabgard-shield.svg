@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 113" role="img" aria-label="ShabGard">
+  <defs>
+    <linearGradient id="m" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FFD98A"/><stop offset="1" stop-color="#F0A238"/></linearGradient>
+    <linearGradient id="n" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1C4684"/><stop offset="1" stop-color="#0B1B3A"/></linearGradient>
+  </defs>
+  <path d="M48 3L90 17V55C90 82 71 100 48 110C25 100 6 82 6 55V17Z" fill="url(#m)"/><path d="M48 8L85.5 20.4V55C85.5 79 69 95.6 48 105C27 95.6 10.500 79 10.500 55V20.400Z" fill="#0B1730"/><path d="M48 11.800L82 23V55C82 77 67 92.600 48 101.200C29 92.600 14 77 14 55V23Z" fill="url(#n)"/><path d="M40.30 34.33A21 21 0 1 0 64.17 60.85A18 18 0 1 1 40.30 34.33Z" fill="url(#m)"/><path d="M47 43Q61 30.6 75 43Q61 55.4 47 43Z" fill="#0B1730" stroke="url(#m)" stroke-width="2.4" stroke-linejoin="round"/><circle cx="61" cy="43" r="4.09" fill="url(#m)"/><circle cx="61" cy="43" r="1.74" fill="#0B1730"/><g fill="#F8F2E4"><circle cx="30" cy="32" r="1.100"/><circle cx="40" cy="26" r=".9"/><circle cx="73" cy="62" r="1"/></g><path d="M36 85L48 91L60 84" fill="none" stroke="#35C3E8" stroke-width="1.300"/><g fill="#35C3E8"><circle cx="36" cy="85" r="2.200"/><circle cx="48" cy="91" r="2.600"/><circle cx="60" cy="84" r="2.200"/></g>
+</svg>

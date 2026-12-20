@@ -17,18 +17,19 @@ enableStaticServing = true
 # printed to the terminal running Streamlit, for the developer only.
 showErrorDetails = "none"
 
-# -- Visual design system ("Cobalt Signal") ------------------------------------
-# Shared by all five pages: colours, fonts, radii and the sidebar. Ivory page,
-# white panels, cobalt as the identity colour; turquoise, coral and violet are
-# accents. dashboard/ui.py only adds what theming cannot express.
+# -- Visual design system (ShabGard, "Night and parchment") --------------------
+# Shared by all five pages: colours, fonts, radii and the sidebar. Night-navy
+# sidebar and page headers, parchment pages, moon gold for the main action and the
+# key figure, sapphire for charts and links. Gold is never a decision colour and
+# never text on parchment. dashboard/ui.py only adds what theming cannot express.
 [theme]
 base = "light"
-primaryColor = "#2546F0"                 # cobalt - buttons, links, focus, active nav
-backgroundColor = "#FAF8F4"              # ivory page
-secondaryBackgroundColor = "#F1F2F7"     # cool neutral for widgets
-textColor = "#141A3A"                    # deep ink (about 16:1 on the page)
-linkColor = "#1F3BD6"
-borderColor = "#E3E1DA"
+primaryColor = "#1F4E9E"                 # sapphire - links, focus, controls (main buttons: gold, ui.py)
+backgroundColor = "#F6F1E7"              # parchment page
+secondaryBackgroundColor = "#F0EADC"     # warm neutral for widgets
+textColor = "#0B1730"                    # night ink (about 16:1 on the page)
+linkColor = "#1A4488"
+borderColor = "#DDD4C1"
 showWidgetBorder = true
 baseRadius = "0.6rem"
 buttonRadius = "0.6rem"
@@ -47,27 +48,33 @@ metricValueFontWeight = 600
 greenColor = "#0E9F7E"
 redColor = "#E04A3C"
 violetColor = "#7C5CFF"
-blueColor = "#2546F0"
+blueColor = "#1F4E9E"
 orangeColor = "#C77A12"
 yellowColor = "#C98A16"
 yellowBackgroundColor = "#FBF4E6"        # softer, warmer caution panels
 yellowTextColor = "#6E4A0E"
-blueBackgroundColor = "#EEF1FE"
-blueTextColor = "#1D33B8"
-grayColor = "#5B6280"
+blueBackgroundColor = "#E8EEF8"
+blueTextColor = "#173E7D"
+grayColor = "#5A6379"
 
-# Brand categorical order (validated: CVD-safe adjacent pairs, >= 3:1 contrast).
-chartCategoricalColors = ["#2546F0", "#0EA5A4", "#F0584A", "#7C5CFF", "#B5862A", "#2E9BE0"]
-chartSequentialColors = ["#EEF1FE", "#DCE2FD", "#BCC7FB", "#97A7F8", "#7287F5", "#5068F2", "#2546F0", "#1F3BD6", "#1A30AD", "#142585"]
+# Brand categorical order (validated: CVD-safe adjacent pairs). Contrast on the
+# chart cards (#FFFDF8): turquoise #0EA5A4 is about 2.98:1, just below 3:1; the
+# other five are at least 3:1. On the parchment page, turquoise, ochre and sky
+# blue are all below 3:1.
+chartCategoricalColors = ["#1F4E9E", "#0EA5A4", "#F0584A", "#7C5CFF", "#B5862A", "#2E9BE0"]
+chartSequentialColors = ["#E8EEF8", "#D3DFF1", "#B3C7E6", "#8DABD8", "#678EC9", "#4270B5", "#1F4E9E", "#1A4488", "#12305F", "#0B1F42"]
 
-dataframeBorderColor = "#E3E1DA"
-dataframeHeaderBackgroundColor = "#F4F3EF"
-dataframeHeaderTextColor = "#141A3A"
+dataframeBorderColor = "#E4DCCB"
+dataframeHeaderBackgroundColor = "#F3EDE0"
+dataframeHeaderTextColor = "#0B1730"
 
 [theme.sidebar]
-backgroundColor = "#FFFFFF"              # clean white navigation panel
-secondaryBackgroundColor = "#F4F5FA"
-borderColor = "#ECEAE4"
+backgroundColor = "#070D1B"              # night navigation panel
+secondaryBackgroundColor = "#16233F"
+textColor = "#E6EAF4"                    # about 16:1 on the night panel
+primaryColor = "#F5B54A"                 # moon gold: active page
+linkColor = "#F5B54A"
+borderColor = "#1F2D4A"
 
 [[theme.fontFaces]]
 family = "Inter"

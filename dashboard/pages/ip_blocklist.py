@@ -7,7 +7,7 @@
   explicit confirmation; success is reported only if unblock() returned True.
 * Nothing here touches a real firewall, the operating system, the network or
   the SQLite event log, and no traffic is processed.
-* Design: shared "Cobalt Signal" components from dashboard/ui.py. Uploaded text
+* Design: shared ShabGard components from dashboard/ui.py. Uploaded text
   (record IDs) is HTML-escaped with ui.esc(), never shown as Markdown.
 """
 
@@ -44,7 +44,7 @@ PAGE_CSS = """
 .st-key-bl_hero .aiips-notice { margin: .4rem 0; }
 .st-key-bl_panel_summary { position: relative; z-index: 3; width: calc(100% - 3.2rem) !important; margin: -3.4rem 1.6rem 0; }
 
-.bl-bar { margin: .6rem 0 0; grid-template-columns: repeat(4, minmax(0,1fr)); box-shadow: none; border: 1px solid #E9E6DF; }
+.bl-bar { margin: .6rem 0 0; grid-template-columns: repeat(4, minmax(0,1fr)); box-shadow: none; border: 1px solid var(--aiips-rule); }
 .bl-more { display: flex; flex-wrap: wrap; gap: .8rem 2.4rem; margin: 1rem 0 .3rem; color: var(--aiips-ink); }
 .bl-more > div { display: flex; align-items: baseline; gap: .6rem; }
 
@@ -58,7 +58,7 @@ PAGE_CSS = """
 .bl-facts dt { font-size: .82rem; font-weight: 400; color: var(--aiips-muted); }
 .bl-facts dd { margin: 0; font-size: .88rem; font-weight: 600; color: var(--aiips-ink); overflow-wrap: anywhere; }
 .bl-facts dd small { font-size: .78rem; font-weight: 400; color: var(--aiips-muted); }
-.bl-code { font: 500 .78rem/1.45 ui-monospace, "Cascadia Mono", Consolas, monospace; background: #F1F2F7; border-radius: .35rem;
+.bl-code { font: 500 .78rem/1.45 ui-monospace, "Cascadia Mono", Consolas, monospace; background: var(--aiips-cool); border-radius: .35rem;
   padding: .12rem .38rem; overflow-wrap: anywhere; }
 
 @media (max-width: 1100px) {
@@ -237,7 +237,7 @@ def _education(config):
                 if duration is None else f"Blocks in this session expire after **{duration:g} seconds**.")
     with st.expander("How the simulated blocklist works"):
         st.markdown(
-            "- **How an IP is added:** when the Day 8 policy decides BLOCK for a record with a valid, "
+            "- **How an IP is added:** when the policy decides BLOCK for a record with a valid, "
             "non-protected source IP, the simulated IPS adds that IP (`NEW_BLOCK`).\n"
             "- **New block vs. existing-rule block:** `NEW_BLOCK` means this record's own decision created "
             "the entry; `BLOCKED_BY_EXISTING_RULE` means the IP was already listed, so the record was "

@@ -1,4 +1,4 @@
-"""AI-IPS Streamlit Security Dashboard (Day 11) - entry point.
+"""ShabGard (AI-IPS) Streamlit Security Dashboard (Day 11) - entry point.
 
 Run from the project root:
 
@@ -105,15 +105,15 @@ def build_pages():
 
 def main():
     # Local brand mark (favicon + sidebar logo): no icon is fetched from an external font server.
-    st.set_page_config(page_title="AI-IPS Security Dashboard", page_icon=str(ui.BRAND_MARK),
+    st.set_page_config(page_title=f"{ui.BRAND_NAME} Security Dashboard", page_icon=str(ui.BRAND_MARK),
                        layout="wide")
-    st.logo(str(ui.BRAND_MARK), size="large")
+    st.logo(str(ui.BRAND_LOCKUP), size="large", icon_image=str(ui.BRAND_SHIELD))
     navigation = st.navigation(build_pages())
     ui.inject_styles()                # shared design system (presentation only)
 
     with st.sidebar:
-        st.markdown("### AI-IPS Security Dashboard")
-        ui.render(ui.notice("simulation", *SIDEBAR_NOTICE))
+        ui.render(f'<p class="aiips-descriptor">{ui.esc(ui.BRAND_DESCRIPTOR)}</p>'
+                  + ui.notice("simulation", *SIDEBAR_NOTICE, tone="dark"))
 
     # Expected model-loading failures get a short, safe message; the full
     # exception goes to the terminal only. Other exceptions (code bugs) are not
