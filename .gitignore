@@ -47,3 +47,9 @@ dataset/**/*.csv
 dataset/**/*.zip
 dataset/**/*.pcap
 dataset/**/*.pcapng
+
+# Local CIC-IDS2017 dataset — keep out of Git
+/dataset/CIC-IDS2017/
+
+# Personal brochure files — keep out of Git
+/brochure/
